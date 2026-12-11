@@ -1,0 +1,48 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: entas-postgres
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-entas_db}
+      POSTGRES_USER: ${POSTGRES_USER:-entas_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-entas_dev_password}
+    ports:
+      - "5432:5432"
+    volumes:
+      - entas_pgdata:/var/lib/postgresql/data
+      - ../database/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-entas_user} -d ${POSTGRES_DB:-entas_db}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  api:
+    build:
+      context: ../../
+      dockerfile: infrastructure/docker/Dockerfile.api
+    container_name: entas-api
+    env_file:
+      - ../../.env.example
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-entas_user}:${POSTGRES_PASSWORD:-entas_dev_password}@postgres:5432/${POSTGRES_DB:-entas_db}
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  web:
+    build:
+      context: ../../
+      dockerfile: infrastructure/docker/Dockerfile.web
+    container_name: entas-web
+    environment:
+      NEXT_PUBLIC_API_URL: http://localhost:8000/api/v1
+    ports:
+      - "3001:3000"
+    depends_on:
+      - api
+
+volumes:
+  entas_pgdata:

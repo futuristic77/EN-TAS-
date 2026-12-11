@@ -1,0 +1,161 @@
+name: EN-TAS CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+  workflow_dispatch:
+
+jobs:
+  web-and-shared-types:
+    name: Web & Shared Types (Node 22)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install root preview & test dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Typecheck root preview & shared-types
+        run: |
+          npm run lint
+          npx tsc -p packages/shared-types/tsconfig.json --noEmit
+
+      - name: Run root Vitest suite
+        run: npm test
+
+      - name: Build root preview bundle
+        run: npm run build
+
+      - name: Install, typecheck, lint, test, and build Next.js app (apps/web)
+        working-directory: apps/web
+        env:
+          NODE_ENV: production
+        run: |
+          npm ci --no-audit --no-fund
+          npm run typecheck
+          npm run lint
+          npm test
+          npm run build
+
+  api-backend:
+    name: FastAPI Backend & PostgreSQL 16 Migrations
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: entas_test
+          POSTGRES_USER: entas_user
+          POSTGRES_PASSWORD: entas_test_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install backend dependencies
+        working-directory: services/api
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run Alembic migrations & verify PostgreSQL 16 schema and constraints
+        working-directory: services/api
+        env:
+          DATABASE_URL: postgresql+psycopg://entas_user:entas_test_password@localhost:5432/entas_test
+          ENTAS_SECRET_KEY: ci-test-secret-key-not-for-production-use-0000000000000000
+        run: |
+          alembic upgrade head
+          python - <<'EOF'
+          import os
+          from sqlalchemy import create_engine, inspect, text
+
+          engine = create_engine(os.environ["DATABASE_URL"])
+          insp = inspect(engine)
+          tables = sorted(insp.get_table_names())
+          expected = [
+              "agent_sessions",
+              "alembic_version",
+              "audit_logs",
+              "bootstrap_locks",
+              "contributions",
+              "devices",
+              "hardware_inventory",
+              "network_settings",
+              "resource_metrics",
+              "tasks",
+              "users",
+              "wallet_ledger",
+          ]
+          assert tables == expected, f"Table mismatch: {tables} != {expected}"
+          with engine.connect() as conn:
+              checks = conn.execute(
+                  text("SELECT conname FROM pg_constraint WHERE contype = 'c'")
+              ).scalars().all()
+              assert "ck_wallet_ledger_no_real_payouts_f01" in checks
+              assert "ck_users_role" in checks
+              assert "ck_devices_status" in checks
+          print("PostgreSQL 16 tables & CHECK constraints verified:", tables)
+          EOF
+
+      - name: Run FastAPI & Scheduler pytest suite against PostgreSQL 16
+        env:
+          DATABASE_URL: postgresql+psycopg://entas_user:entas_test_password@localhost:5432/entas_test
+          ENTAS_SECRET_KEY: ci-test-secret-key-not-for-production-use-0000000000000000
+        run: |
+          pytest services/api/tests -v
+          pytest services/scheduler/tests -v
+
+  desktop-agent-matrix:
+    name: Desktop Agent (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run Desktop Agent unit tests (stdlib unittest)
+        run: python -m unittest discover -s agents/desktop/tests -p "test_*.py" -v
+
+      - name: Run Desktop Agent local diagnostic smoke check
+        run: python agents/desktop/src/main.py --diagnostic --json
+
+      - name: Run Linux install & uninstall check
+        if: runner.os == 'Linux'
+        run: |
+          bash agents/desktop/linux/install_linux.sh
+          bash agents/desktop/linux/uninstall_linux.sh
+
+      - name: Run Windows PowerShell install & uninstall check
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./agents/desktop/windows/install_windows.ps1
+          ./agents/desktop/windows/uninstall_windows.ps1

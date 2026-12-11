@@ -1,0 +1,6 @@
+{
+  "name": "EN-TAS — Distributed Computing Network",
+  "description": "Infrastructure informatique distribuée EN-TAS : supervision des nœuds, inventaire matériel, agent desktop Windows/Linux et API backend.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
