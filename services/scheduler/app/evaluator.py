@@ -4,6 +4,9 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 
+MAX_SAFE_RESOURCE_PERCENT = 90
+
+
 @dataclass(frozen=True)
 class NodeSnapshot:
     device_id: str
@@ -12,6 +15,7 @@ class NodeSnapshot:
     last_heartbeat_at: datetime | None
     allowed_cpu_percent: int
     allowed_ram_percent: int
+    allowed_gpu_percent: int = 0
 
 
 @dataclass(frozen=True)
@@ -23,6 +27,12 @@ class ReadinessEvaluation:
     dispatch_enabled: bool = False
 
 
+def _as_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 def evaluate_node_readiness(
     node: NodeSnapshot,
     *,
@@ -30,11 +40,30 @@ def evaluate_node_readiness(
     stale_timeout_seconds: int = 120,
 ) -> ReadinessEvaluation:
     """
-    Evaluate node heartbeat freshness and permission boundaries.
+    Evaluate node heartbeat freshness, status, permission mode, and resource limits.
 
     Foundation 01 never dispatches client workloads (`dispatch_enabled = False`).
     """
-    ref_time = now or datetime.now(timezone.utc)
+    ref_time = _as_utc(now or datetime.now(timezone.utc))
+
+    if node.status == "revoked":
+        return ReadinessEvaluation(
+            device_id=node.device_id,
+            is_stale=True,
+            eligible_for_future_dispatch=False,
+            reason="device_revoked",
+            dispatch_enabled=False,
+        )
+
+    if node.status == "paused" or node.permission_mode == "suspended":
+        return ReadinessEvaluation(
+            device_id=node.device_id,
+            is_stale=False,
+            eligible_for_future_dispatch=False,
+            reason="device_suspended",
+            dispatch_enabled=False,
+        )
+
     if node.last_heartbeat_at is None:
         return ReadinessEvaluation(
             device_id=node.device_id,
@@ -44,7 +73,8 @@ def evaluate_node_readiness(
             dispatch_enabled=False,
         )
 
-    is_stale = (ref_time - node.last_heartbeat_at) > timedelta(seconds=stale_timeout_seconds)
+    hb_utc = _as_utc(node.last_heartbeat_at)
+    is_stale = (ref_time - hb_utc) > timedelta(seconds=max(1, stale_timeout_seconds))
     if is_stale:
         return ReadinessEvaluation(
             device_id=node.device_id,
@@ -54,7 +84,25 @@ def evaluate_node_readiness(
             dispatch_enabled=False,
         )
 
-    if node.status != "online" or node.permission_mode != "connected_idle":
+    if node.status != "online":
+        return ReadinessEvaluation(
+            device_id=node.device_id,
+            is_stale=False,
+            eligible_for_future_dispatch=False,
+            reason="device_offline",
+            dispatch_enabled=False,
+        )
+
+    if node.permission_mode == "diagnostic_only":
+        return ReadinessEvaluation(
+            device_id=node.device_id,
+            is_stale=False,
+            eligible_for_future_dispatch=False,
+            reason="permission_diagnostic_only",
+            dispatch_enabled=False,
+        )
+
+    if node.permission_mode != "connected_idle":
         return ReadinessEvaluation(
             device_id=node.device_id,
             is_stale=False,
@@ -69,6 +117,20 @@ def evaluate_node_readiness(
             is_stale=False,
             eligible_for_future_dispatch=False,
             reason="zero_resource_allowance",
+            dispatch_enabled=False,
+        )
+
+    if (
+        node.allowed_cpu_percent > MAX_SAFE_RESOURCE_PERCENT
+        or node.allowed_ram_percent > MAX_SAFE_RESOURCE_PERCENT
+        or node.allowed_gpu_percent < 0
+        or node.allowed_gpu_percent > MAX_SAFE_RESOURCE_PERCENT
+    ):
+        return ReadinessEvaluation(
+            device_id=node.device_id,
+            is_stale=False,
+            eligible_for_future_dispatch=False,
+            reason="invalid_resource_limits",
             dispatch_enabled=False,
         )
 

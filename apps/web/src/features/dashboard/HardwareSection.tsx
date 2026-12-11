@@ -17,7 +17,7 @@ export function HardwareSection({ devices }: HardwareSectionProps) {
 
       {devices.length === 0 ? (
         <div className="bg-white border border-slate-200 rounded-lg p-8 text-center text-sm text-slate-500">
-          Aucun inventaire matériel disponible. Lancez un diagnostic local pour inspecter votre machine.
+          Aucun inventaire matériel disponible. Exécutez l’agent desktop sur une machine contributrice avec consentement explicite.
         </div>
       ) : (
         <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">

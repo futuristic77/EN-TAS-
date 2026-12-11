@@ -20,12 +20,24 @@ def _load_secret_key(environment: str) -> str:
     return raw or "dev-only-insecure-key-replace-before-production-0000000000000000"
 
 
+def _load_bootstrap_token(environment: str) -> str | None:
+    raw = os.getenv("ENTAS_BOOTSTRAP_TOKEN", "").strip()
+    is_insecure = (
+        not raw
+        or raw.startswith("CHANGE_ME")
+        or len(raw) < 16
+    )
+    if is_insecure:
+        return None
+    return raw
+
+
 def _load_cors_origins(environment: str) -> tuple[str, ...]:
     origins = tuple(
         origin.strip()
         for origin in os.getenv(
             "ENTAS_CORS_ORIGINS",
-            "http://localhost:3000,http://127.0.0.1:3000",
+            "http://localhost:3000,http://127.0.0.1:3000,http://localhost:3001,http://127.0.0.1:3001",
         ).split(",")
         if origin.strip()
     )
@@ -42,6 +54,7 @@ class Settings:
     environment: str = os.getenv("ENTAS_ENV", "development")
     database_url: str = os.getenv("DATABASE_URL", "sqlite+pysqlite:///./entas_dev.db")
     secret_key: str = _load_secret_key(os.getenv("ENTAS_ENV", "development"))
+    bootstrap_token: str | None = _load_bootstrap_token(os.getenv("ENTAS_ENV", "development"))
     cors_origins: tuple[str, ...] = _load_cors_origins(os.getenv("ENTAS_ENV", "development"))
     stale_device_timeout_seconds: int = int(os.getenv("ENTAS_STALE_TIMEOUT_SECONDS", "120"))
 

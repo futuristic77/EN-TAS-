@@ -86,36 +86,42 @@ export function NetworkSection({ overview, devices, sessions }: NetworkSectionPr
           <h2 className="text-base font-semibold text-slate-900">Sessions d’authentification des agents</h2>
         </div>
         <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse">
-            <thead>
-              <tr className="border-b border-slate-200 bg-slate-50/60 text-xs font-medium text-slate-500">
-                <th className="py-3 px-4">Session</th>
-                <th className="py-3 px-4">Préfixe du jeton</th>
-                <th className="py-3 px-4">Empreinte IP (SHA-256)</th>
-                <th className="py-3 px-4">Émission</th>
-                <th className="py-3 px-4">Statut</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 text-sm">
-              {sessions.map((session) => (
-                <tr key={session.id}>
-                  <td className="py-3 px-4 text-xs font-mono text-slate-800">{session.id}</td>
-                  <td className="py-3 px-4 text-xs font-mono text-slate-700">{session.tokenPrefix}…</td>
-                  <td className="py-3 px-4 text-xs font-mono text-slate-500">{session.lastIpHash ?? '—'}</td>
-                  <td className="py-3 px-4 text-xs font-mono tabular-nums text-slate-500">
-                    {formatDateTime(session.issuedAt)}
-                  </td>
-                  <td className="py-3 px-4 text-xs font-semibold">
-                    {session.isActive ? (
-                      <span className="text-emerald-700">Active</span>
-                    ) : (
-                      <span className="text-red-700">Révoquée</span>
-                    )}
-                  </td>
+          {sessions.length === 0 ? (
+            <div className="p-6 text-center text-xs text-slate-500">
+              Aucune session visible (aucune session active ou accès réservé aux rôles administrateur / opérateur).
+            </div>
+          ) : (
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50/60 text-xs font-medium text-slate-500">
+                  <th className="py-3 px-4">Session</th>
+                  <th className="py-3 px-4">Préfixe du jeton</th>
+                  <th className="py-3 px-4">Empreinte IP (SHA-256)</th>
+                  <th className="py-3 px-4">Émission</th>
+                  <th className="py-3 px-4">Statut</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-slate-100 text-sm">
+                {sessions.map((session) => (
+                  <tr key={session.id}>
+                    <td className="py-3 px-4 text-xs font-mono text-slate-800">{session.id}</td>
+                    <td className="py-3 px-4 text-xs font-mono text-slate-700">{session.tokenPrefix}…</td>
+                    <td className="py-3 px-4 text-xs font-mono text-slate-500">{session.lastIpHash ?? '—'}</td>
+                    <td className="py-3 px-4 text-xs font-mono tabular-nums text-slate-500">
+                      {formatDateTime(session.issuedAt)}
+                    </td>
+                    <td className="py-3 px-4 text-xs font-semibold">
+                      {session.isActive ? (
+                        <span className="text-emerald-700">Active</span>
+                      ) : (
+                        <span className="text-red-700">Révoquée</span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
         </div>
       </section>
     </div>

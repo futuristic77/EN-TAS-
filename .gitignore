@@ -6,6 +6,7 @@ dist/
 out/
 coverage/
 .turbo/
+.aistudio/
 *.tsbuildinfo
 next-env.d.ts
 

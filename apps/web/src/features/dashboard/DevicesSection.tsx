@@ -10,6 +10,7 @@ import {
 
 interface DevicesSectionProps {
   devices: DeviceRecord[];
+  canManageDevices: boolean;
   onTogglePause: (deviceId: string) => void;
   onRevoke: (deviceId: string) => void;
   isBusy: boolean;
@@ -17,6 +18,7 @@ interface DevicesSectionProps {
 
 export function DevicesSection({
   devices,
+  canManageDevices,
   onTogglePause,
   onRevoke,
   isBusy,
@@ -124,7 +126,9 @@ export function DevicesSection({
                         v{device.agentVersion} · {device.permissionMode}
                       </td>
                       <td className="py-3.5 px-4 text-right whitespace-nowrap space-x-2">
-                        {device.status !== 'revoked' ? (
+                        {device.status === 'revoked' ? (
+                          <span className="text-xs text-slate-400">Session révoquée</span>
+                        ) : canManageDevices ? (
                           <>
                             <button
                               type="button"
@@ -144,7 +148,7 @@ export function DevicesSection({
                             </button>
                           </>
                         ) : (
-                          <span className="text-xs text-slate-400">Session révoquée</span>
+                          <span className="text-xs text-slate-400">Lecture seule</span>
                         )}
                       </td>
                     </tr>

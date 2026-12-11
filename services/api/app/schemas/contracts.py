@@ -13,6 +13,25 @@ class UserRegisterRequest(BaseModel):
     role: Literal["admin", "operator", "contributor", "viewer"] = "contributor"
 
 
+class AdminBootstrapRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=255)
+    display_name: str = Field(min_length=2, max_length=120)
+    password: str = Field(min_length=12, max_length=128)
+    bootstrap_token: str | None = Field(default=None, min_length=16, max_length=256)
+
+
+class AdminCreateUserRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=255)
+    display_name: str = Field(min_length=2, max_length=120)
+    password: str = Field(min_length=8, max_length=128)
+    role: Literal["operator", "contributor", "viewer"] = "operator"
+
+
+class BootstrapStatusResponse(BaseModel):
+    admin_bootstrapped: bool
+    http_bootstrap_configured: bool
+
+
 class UserLoginRequest(BaseModel):
     email: str = Field(min_length=5, max_length=255)
     password: str = Field(min_length=8, max_length=128)

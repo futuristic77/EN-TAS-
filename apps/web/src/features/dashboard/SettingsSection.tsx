@@ -6,6 +6,7 @@ import type { AgentSessionRecord, NetworkSettings } from '../../types';
 interface SettingsSectionProps {
   settings: NetworkSettings;
   sessions: AgentSessionRecord[];
+  canManageSettings: boolean;
   onSaveSettings: (updated: Partial<NetworkSettings>) => void;
   onRevokeDevice: (deviceId: string) => void;
   isBusy: boolean;
@@ -14,6 +15,7 @@ interface SettingsSectionProps {
 export function SettingsSection({
   settings,
   sessions,
+  canManageSettings,
   onSaveSettings,
   onRevokeDevice,
   isBusy,
@@ -132,10 +134,17 @@ export function SettingsSection({
             <span>Exiger un consentement local explicite avant tout enregistrement d’agent</span>
           </label>
 
-          <div className="pt-2 flex justify-end">
+          <div className="pt-2 flex items-center justify-between gap-4">
+            {!canManageSettings ? (
+              <span className="text-xs text-amber-800">
+                Modification réservée aux rôles administrateur ou opérateur.
+              </span>
+            ) : (
+              <span />
+            )}
             <button
               type="submit"
-              disabled={isBusy}
+              disabled={isBusy || !canManageSettings}
               className="px-4 py-2 text-sm font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-md disabled:opacity-60"
             >
               Enregistrer les paramètres
@@ -172,7 +181,11 @@ export function SettingsSection({
               Sessions actives ({sessions.filter((s) => s.isActive).length})
             </p>
             {sessions.filter((s) => s.isActive).length === 0 ? (
-              <p className="text-xs text-slate-500">Aucune session active.</p>
+              <p className="text-xs text-slate-500">
+                {canManageSettings
+                  ? 'Aucune session active.'
+                  : 'Détails des sessions masqués pour ce rôle.'}
+              </p>
             ) : (
               <ul className="space-y-2">
                 {sessions
@@ -180,14 +193,16 @@ export function SettingsSection({
                   .map((s) => (
                     <li key={s.id} className="flex items-center justify-between gap-2 text-xs">
                       <span className="font-mono text-slate-700 truncate">{s.tokenPrefix}…</span>
-                      <button
-                        type="button"
-                        onClick={() => onRevokeDevice(s.deviceId)}
-                        disabled={isBusy}
-                        className="text-red-700 hover:underline shrink-0"
-                      >
-                        Révoquer
-                      </button>
+                      {canManageSettings ? (
+                        <button
+                          type="button"
+                          onClick={() => onRevokeDevice(s.deviceId)}
+                          disabled={isBusy}
+                          className="text-red-700 hover:underline shrink-0"
+                        >
+                          Révoquer
+                        </button>
+                      ) : null}
                     </li>
                   ))}
               </ul>

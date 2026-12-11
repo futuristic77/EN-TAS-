@@ -25,7 +25,7 @@ EN-TAS/
 └── src/                      # Point d'entrée Vite pour l'aperçu web local
 ```
 
-> **Note d'architecture** : La racine du dépôt inclut `server.ts`, `vite.config.ts` et `src/` pour permettre un aperçu full-stack immédiat sur le port `3000` (sans base PostgreSQL externe requise), tout en conservant `apps/web/` (Next.js) et `services/api/` (FastAPI) totalement indépendants pour le déploiement réel.
+> **Note d'architecture** : La racine du dépôt (`server.ts`, `vite.config.ts`, `src/`) sert uniquement d'**aperçu de développement** sur le port `3000`. En production, `apps/web` (Next.js) communique directement avec `services/api` (FastAPI) via le proxy `/api/v1` (`ENTAS_API_INTERNAL_URL`) et PostgreSQL 16.
 
 ## Démarrage rapide
 
@@ -33,21 +33,21 @@ EN-TAS/
 
 - Node.js 22+ et npm 10+
 - Python 3.11+
-- PostgreSQL 16 (optionnel pour le mode SQLite local ou l'aperçu Node)
+- PostgreSQL 16 (requis en production ; SQLite possible en tests locaux)
 
-### 2. Aperçu web + diagnostic Python local (port 3000)
+### 2. Aperçu web de développement (port 3000)
 
 ```bash
 npm install
 npm run dev
 ```
 
-Ouvrez ensuite `http://localhost:3000`. Le bouton **Diagnostic local** exécute réellement `python3 agents/desktop/src/main.py --diagnostic --json` sur la machine hôte.
+Ouvrez ensuite `http://localhost:3000` puis initialisez le compte administrateur d'aperçu ou connectez-vous. Le diagnostic matériel s'effectue toujours depuis la machine du contributeur avec l'agent Python ci-dessous (jamais en sondant le serveur distant).
 
-### 3. Agent desktop (mode diagnostic hors ligne)
+### 3. Agent desktop sur la machine contributrice (mode diagnostic hors ligne)
 
 ```bash
-python3 agents/desktop/src/main.py --diagnostic
+python3 agents/desktop/src/main.py --diagnostic --json
 ```
 
 ### 4. Backend FastAPI & migrations Alembic

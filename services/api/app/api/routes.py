@@ -10,9 +10,12 @@ from app.core.database import get_db
 from app.core.security import verify_access_token
 from app.models.entities import Device, User
 from app.schemas.contracts import (
+    AdminBootstrapRequest,
+    AdminCreateUserRequest,
     AgentHeartbeatRequest,
     AgentHeartbeatResponse,
     AuthTokenResponse,
+    BootstrapStatusResponse,
     DeviceRegisterRequest,
     DeviceRegisterResponse,
     DeviceSummary,
@@ -65,6 +68,15 @@ def require_operator_or_admin(user: User = Depends(get_current_user)) -> User:
     return user
 
 
+def require_admin(user: User = Depends(get_current_user)) -> User:
+    if user.role != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Administrator role required.",
+        )
+    return user
+
+
 @router.get("/health", tags=["System"])
 def health_check() -> dict[str, str]:
     return {
@@ -94,6 +106,77 @@ def register_user(payload: UserRegisterRequest, db: Session = Depends(get_db)) -
             is_active=user.is_active,
             created_at=user.created_at,
         ),
+    )
+
+
+@router.get("/auth/bootstrap-status", response_model=BootstrapStatusResponse, tags=["Auth"])
+def bootstrap_status(db: Session = Depends(get_db)) -> BootstrapStatusResponse:
+    return BootstrapStatusResponse(**network_service.get_bootstrap_status(db))
+
+
+@router.post(
+    "/auth/bootstrap-admin",
+    response_model=AuthTokenResponse,
+    status_code=status.HTTP_201_CREATED,
+    tags=["Auth"],
+)
+def bootstrap_admin(
+    payload: AdminBootstrapRequest,
+    x_bootstrap_token: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> AuthTokenResponse:
+    token_candidate = x_bootstrap_token or payload.bootstrap_token
+    try:
+        user, token = network_service.bootstrap_primary_admin(
+            db,
+            email=payload.email,
+            display_name=payload.display_name,
+            password=payload.password,
+            provided_token=token_candidate,
+            require_token=True,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    return AuthTokenResponse(
+        access_token=token,
+        user=UserProfileResponse(
+            id=user.id,
+            email=user.email,
+            display_name=user.display_name,
+            role=user.role,
+            is_active=user.is_active,
+            created_at=user.created_at,
+        ),
+    )
+
+
+@router.post(
+    "/admin/users",
+    response_model=UserProfileResponse,
+    status_code=status.HTTP_201_CREATED,
+    tags=["Auth", "Security"],
+)
+def create_privileged_user(
+    payload: AdminCreateUserRequest,
+    admin_user: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> UserProfileResponse:
+    try:
+        created = network_service.admin_create_user(db, payload, actor_label=admin_user.email)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return UserProfileResponse(
+        id=created.id,
+        email=created.email,
+        display_name=created.display_name,
+        role=created.role,
+        is_active=created.is_active,
+        created_at=created.created_at,
     )
 
 
@@ -129,17 +212,26 @@ def get_me(user: User = Depends(get_current_user)) -> UserProfileResponse:
 
 
 @router.get("/dashboard", tags=["Overview"])
-def get_dashboard_snapshot(db: Session = Depends(get_db)) -> dict[str, object]:
-    return network_service.build_dashboard_snapshot(db)
+def get_dashboard_snapshot(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    return network_service.build_dashboard_snapshot(db, viewer_role=current_user.role)
 
 
 @router.get("/overview", response_model=OverviewResponse, tags=["Overview"])
-def get_overview(db: Session = Depends(get_db)) -> OverviewResponse:
+def get_overview(
+    _current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> OverviewResponse:
     return network_service.build_overview(db)
 
 
 @router.get("/devices", response_model=list[DeviceSummary], tags=["Devices"])
-def get_devices(db: Session = Depends(get_db)) -> list[DeviceSummary]:
+def get_devices(
+    _current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[DeviceSummary]:
     devices = db.scalars(select(Device).order_by(Device.created_at.desc())).all()
     return [
         DeviceSummary(
@@ -188,7 +280,7 @@ def toggle_pause(
 ) -> dict[str, object]:
     try:
         result = network_service.toggle_device_pause(db, device_id, actor_label=operator.email)
-        return {**result, "snapshot": network_service.build_dashboard_snapshot(db)}
+        return {**result, "snapshot": network_service.build_dashboard_snapshot(db, viewer_role=operator.role)}
     except LookupError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except ValueError as exc:
@@ -203,7 +295,7 @@ def revoke_device(
 ) -> dict[str, object]:
     try:
         result = network_service.revoke_device_sessions(db, device_id, actor_label=operator.email)
-        return {**result, "snapshot": network_service.build_dashboard_snapshot(db)}
+        return {**result, "snapshot": network_service.build_dashboard_snapshot(db, viewer_role=operator.role)}
     except LookupError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
@@ -224,12 +316,18 @@ def submit_heartbeat(
 
 
 @router.get("/hardware", tags=["Hardware"])
-def get_hardware(db: Session = Depends(get_db)) -> dict[str, object]:
+def get_hardware(
+    _current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
     return {"items": network_service.list_hardware_rows(db)}
 
 
 @router.get("/tasks", tags=["Tasks"])
-def get_tasks(db: Session = Depends(get_db)) -> dict[str, object]:
+def get_tasks(
+    _current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
     return {
         "foundation_notice": "Client workload execution is disabled in Foundation 01.",
         "items": network_service.list_tasks(db),
@@ -237,12 +335,18 @@ def get_tasks(db: Session = Depends(get_db)) -> dict[str, object]:
 
 
 @router.get("/contributions", tags=["Contributions"])
-def get_contributions(db: Session = Depends(get_db)) -> dict[str, object]:
+def get_contributions(
+    _current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
     return {"items": network_service.list_contributions(db)}
 
 
 @router.get("/ledger", tags=["Earnings"])
-def get_ledger(db: Session = Depends(get_db)) -> dict[str, object]:
+def get_ledger(
+    _current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
     return {
         "payouts_enabled": False,
         "foundation_notice": "No real financial payouts or balances exist in Foundation 01.",
@@ -251,13 +355,20 @@ def get_ledger(db: Session = Depends(get_db)) -> dict[str, object]:
 
 
 @router.get("/audit-logs", tags=["Security"])
-def get_audit_logs(limit: int = 50, db: Session = Depends(get_db)) -> dict[str, object]:
+def get_audit_logs(
+    limit: int = 50,
+    _operator: User = Depends(require_operator_or_admin),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
     safe_limit = max(1, min(limit, 200))
     return {"items": network_service.list_audit_logs(db, limit=safe_limit)}
 
 
 @router.get("/settings", tags=["Settings"])
-def get_network_settings(db: Session = Depends(get_db)) -> dict[str, object]:
+def get_network_settings(
+    _current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
     cfg = network_service.get_or_create_settings(db)
     return {
         "network_name": cfg.network_name,
@@ -281,4 +392,4 @@ def update_network_settings(
     db: Session = Depends(get_db),
 ) -> dict[str, object]:
     network_service.update_settings(db, payload, actor_label=operator.email)
-    return network_service.build_dashboard_snapshot(db)
+    return network_service.build_dashboard_snapshot(db, viewer_role=operator.role)

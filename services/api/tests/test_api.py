@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -11,28 +12,30 @@ API_ROOT = Path(__file__).resolve().parents[1]
 if str(API_ROOT) not in sys.path:
     sys.path.insert(0, str(API_ROOT))
 
-from concurrent.futures import ThreadPoolExecutor
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
-from app.core.config import _load_cors_origins, _load_secret_key
+from app.core.config import _load_bootstrap_token, _load_cors_origins, _load_secret_key
 from app.core.database import Base, SessionLocal, engine
 from app.core.security import create_access_token, hash_password, verify_access_token, verify_password
 from app.main import app
 from app.models.entities import AgentSession, BootstrapLock, User, WalletLedger
 
+TEST_BOOTSTRAP_TOKEN = "entas-ci-bootstrap-token-0123456789abcdef"
+
 
 @pytest.fixture(autouse=True)
-def reset_database():
+def reset_database(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("ENTAS_BOOTSTRAP_TOKEN", TEST_BOOTSTRAP_TOKEN)
     Base.metadata.drop_all(bind=engine)
     Base.metadata.create_all(bind=engine)
     yield
     Base.metadata.drop_all(bind=engine)
 
 
-def test_production_secret_key_and_cors_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_production_secret_key_bootstrap_and_cors_validation(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("ENTAS_SECRET_KEY", raising=False)
     with pytest.raises(RuntimeError):
         _load_secret_key("production")
@@ -43,6 +46,13 @@ def test_production_secret_key_and_cors_validation(monkeypatch: pytest.MonkeyPat
 
     monkeypatch.setenv("ENTAS_SECRET_KEY", "a" * 64)
     assert _load_secret_key("production") == "a" * 64
+
+    monkeypatch.delenv("ENTAS_BOOTSTRAP_TOKEN", raising=False)
+    assert _load_bootstrap_token("production") is None
+    monkeypatch.setenv("ENTAS_BOOTSTRAP_TOKEN", "CHANGE_ME_BOOTSTRAP_ADMIN_TOKEN")
+    assert _load_bootstrap_token("production") is None
+    monkeypatch.setenv("ENTAS_BOOTSTRAP_TOKEN", TEST_BOOTSTRAP_TOKEN)
+    assert _load_bootstrap_token("production") == TEST_BOOTSTRAP_TOKEN
 
     monkeypatch.setenv("ENTAS_CORS_ORIGINS", "*")
     with pytest.raises(RuntimeError):
@@ -66,13 +76,98 @@ def test_password_hashing_and_jwt_verification() -> None:
     assert verify_access_token(token, "wrong-secret") is None
 
 
-def test_health_endpoint() -> None:
+def test_public_health_and_unauthenticated_access_blocked() -> None:
     client = TestClient(app)
-    res = client.get("/api/v1/health")
-    assert res.status_code == 200
-    body = res.json()
-    assert body["status"] == "ok"
-    assert body["service"] == "EN-TAS API"
+
+    health = client.get("/api/v1/health")
+    assert health.status_code == 200
+    assert health.json()["status"] == "ok"
+
+    boot_status = client.get("/api/v1/auth/bootstrap-status")
+    assert boot_status.status_code == 200
+    assert boot_status.json()["admin_bootstrapped"] is False
+
+    for path in (
+        "/api/v1/auth/me",
+        "/api/v1/dashboard",
+        "/api/v1/overview",
+        "/api/v1/devices",
+        "/api/v1/hardware",
+        "/api/v1/tasks",
+        "/api/v1/contributions",
+        "/api/v1/ledger",
+        "/api/v1/audit-logs",
+        "/api/v1/settings",
+    ):
+        assert client.get(path).status_code == 401, f"Expected 401 on {path}"
+
+    assert client.put("/api/v1/settings", json={"defaultMaxCpuPercent": 40}).status_code == 401
+    assert client.post("/api/v1/devices/some-id/toggle-pause").status_code == 401
+    assert client.post("/api/v1/devices/some-id/revoke").status_code == 401
+    assert (
+        client.post(
+            "/api/v1/admin/users",
+            json={
+                "email": "op@entas.local",
+                "display_name": "Op",
+                "password": "OperatorPassword!2026",
+                "role": "operator",
+            },
+        ).status_code
+        == 401
+    )
+
+
+def test_public_registration_cannot_create_admin_or_operator(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = TestClient(app)
+
+    res_admin = client.post(
+        "/api/v1/auth/register",
+        json={
+            "email": "attacker-admin@entas.local",
+            "display_name": "Attacker Admin",
+            "password": "AttackerPassword!2026",
+            "role": "admin",
+        },
+    )
+    assert res_admin.status_code == 403
+
+    res_op = client.post(
+        "/api/v1/auth/register",
+        json={
+            "email": "attacker-op@entas.local",
+            "display_name": "Attacker Op",
+            "password": "AttackerPassword!2026",
+            "role": "operator",
+        },
+    )
+    assert res_op.status_code == 403
+
+    # Bootstrap without server token configured fails with 503
+    monkeypatch.delenv("ENTAS_BOOTSTRAP_TOKEN", raising=False)
+    no_cfg = client.post(
+        "/api/v1/auth/bootstrap-admin",
+        json={
+            "email": "admin@entas.local",
+            "display_name": "Admin",
+            "password": "AdminPassword!2026",
+            "bootstrap_token": "some-invalid-token-1234",
+        },
+    )
+    assert no_cfg.status_code == 503
+
+    # Bootstrap with wrong token fails with 403
+    monkeypatch.setenv("ENTAS_BOOTSTRAP_TOKEN", TEST_BOOTSTRAP_TOKEN)
+    wrong_tok = client.post(
+        "/api/v1/auth/bootstrap-admin",
+        headers={"X-Bootstrap-Token": "wrong-bootstrap-token-1234"},
+        json={
+            "email": "admin@entas.local",
+            "display_name": "Admin",
+            "password": "AdminPassword!2026",
+        },
+    )
+    assert wrong_tok.status_code == 403
 
 
 def test_device_registration_requires_explicit_consent() -> None:
@@ -97,48 +192,58 @@ def test_device_registration_requires_explicit_consent() -> None:
     assert res.status_code == 400
 
 
-def test_atomic_admin_bootstrap_rbac_heartbeat_pause_settings_and_revocation() -> None:
-    client = TestClient(app)
-
-    # First admin bootstrap succeeds once
-    admin_reg = client.post(
-        "/api/v1/auth/register",
+def _bootstrap_admin(client: TestClient, email: str = "admin@entas.local") -> str:
+    res = client.post(
+        "/api/v1/auth/bootstrap-admin",
+        headers={"X-Bootstrap-Token": TEST_BOOTSTRAP_TOKEN},
         json={
-            "email": "admin@entas.local",
+            "email": email,
             "display_name": "Admin EN-TAS",
             "password": "AdminPassword!2026",
-            "role": "admin",
         },
     )
-    assert admin_reg.status_code == 201
-    admin_token = admin_reg.json()["access_token"]
-    assert admin_reg.json()["user"]["role"] == "admin"
+    assert res.status_code == 201
+    assert res.json()["user"]["role"] == "admin"
+    return res.json()["access_token"]
 
-    # Second admin or operator self-assignment must be rejected with 403 Forbidden
-    second_admin = client.post(
-        "/api/v1/auth/register",
+
+def test_rbac_permissions_for_all_roles_and_device_lifecycle() -> None:
+    client = TestClient(app)
+    admin_token = _bootstrap_admin(client)
+
+    # Second bootstrap attempt fails even with valid token
+    second_boot = client.post(
+        "/api/v1/auth/bootstrap-admin",
+        headers={"X-Bootstrap-Token": TEST_BOOTSTRAP_TOKEN},
         json={
-            "email": "attacker-admin@entas.local",
-            "display_name": "Attacker",
-            "password": "AttackerPassword!2026",
-            "role": "admin",
+            "email": "second-admin@entas.local",
+            "display_name": "Second Admin",
+            "password": "AdminPassword!2026",
         },
     )
-    assert second_admin.status_code == 403
+    assert second_boot.status_code == 403
 
-    operator_escalation = client.post(
-        "/api/v1/auth/register",
+    # Admin provisions an operator account
+    op_create = client.post(
+        "/api/v1/admin/users",
+        headers={"Authorization": f"Bearer {admin_token}"},
         json={
-            "email": "attacker-op@entas.local",
-            "display_name": "Attacker Op",
-            "password": "AttackerPassword!2026",
+            "email": "operator@entas.local",
+            "display_name": "Operateur EN-TAS",
+            "password": "OperatorPassword!2026",
             "role": "operator",
         },
     )
-    assert operator_escalation.status_code == 403
+    assert op_create.status_code == 201
+    assert op_create.json()["role"] == "operator"
 
-    # Standard contributor registration succeeds
-    contrib_reg = client.post(
+    op_token = client.post(
+        "/api/v1/auth/login",
+        json={"email": "operator@entas.local", "password": "OperatorPassword!2026"},
+    ).json()["access_token"]
+
+    # Public registrations for contributor and viewer
+    contrib_token = client.post(
         "/api/v1/auth/register",
         json={
             "email": "contrib@entas.local",
@@ -146,19 +251,19 @@ def test_atomic_admin_bootstrap_rbac_heartbeat_pause_settings_and_revocation() -
             "password": "ContribPassword!2026",
             "role": "contributor",
         },
-    )
-    assert contrib_reg.status_code == 201
-    contrib_token = contrib_reg.json()["access_token"]
-    assert contrib_reg.json()["user"]["role"] == "contributor"
+    ).json()["access_token"]
 
-    # Login endpoint check
-    login_res = client.post(
-        "/api/v1/auth/login",
-        json={"email": "admin@entas.local", "password": "AdminPassword!2026"},
-    )
-    assert login_res.status_code == 200
-    assert client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {admin_token}"}).status_code == 200
+    viewer_token = client.post(
+        "/api/v1/auth/register",
+        json={
+            "email": "viewer@entas.local",
+            "display_name": "Lecteur",
+            "password": "ViewerPassword!2026",
+            "role": "viewer",
+        },
+    ).json()["access_token"]
 
+    # Register a consented device + submit heartbeat
     reg = client.post(
         "/api/v1/devices/register",
         json={
@@ -190,9 +295,8 @@ def test_atomic_admin_bootstrap_rbac_heartbeat_pause_settings_and_revocation() -
         },
     )
     assert reg.status_code == 201
-    reg_data = reg.json()
-    device_id = reg_data["device_id"]
-    agent_token = reg_data["agent_token"]
+    device_id = reg.json()["device_id"]
+    agent_token = reg.json()["agent_token"]
 
     hb = client.post(
         "/api/v1/agents/heartbeat",
@@ -209,42 +313,76 @@ def test_atomic_admin_bootstrap_rbac_heartbeat_pause_settings_and_revocation() -
     assert hb.status_code == 200
     assert hb.json()["assigned_task_id"] is None
 
-    # Dashboard snapshot parity endpoint
-    dash = client.get("/api/v1/dashboard")
-    assert dash.status_code == 200
-    assert dash.json()["overview"]["registeredDevices"] == 1
+    # Viewer and contributor can read operational views, but security logs & sessions are redacted/blocked
+    for low_priv_token in (viewer_token, contrib_token):
+        headers = {"Authorization": f"Bearer {low_priv_token}"}
+        assert client.get("/api/v1/overview", headers=headers).status_code == 200
+        assert client.get("/api/v1/devices", headers=headers).status_code == 200
+        assert client.get("/api/v1/hardware", headers=headers).status_code == 200
+        assert client.get("/api/v1/tasks", headers=headers).status_code == 200
+        assert client.get("/api/v1/contributions", headers=headers).status_code == 200
+        assert client.get("/api/v1/ledger", headers=headers).status_code == 200
+        assert client.get("/api/v1/settings", headers=headers).status_code == 200
 
-    # Unauthenticated and contributor attempts to revoke or mutate settings must fail
-    assert client.post(f"/api/v1/devices/{device_id}/revoke").status_code == 401
+        dash = client.get("/api/v1/dashboard", headers=headers)
+        assert dash.status_code == 200
+        assert dash.json()["sessions"] == []
+        assert dash.json()["auditLogs"] == []
+        assert dash.json()["overview"]["recentAuditLogs"] == []
+
+        assert client.get("/api/v1/audit-logs", headers=headers).status_code == 403
+        assert client.post(f"/api/v1/devices/{device_id}/toggle-pause", headers=headers).status_code == 403
+        assert client.post(f"/api/v1/devices/{device_id}/revoke", headers=headers).status_code == 403
+        assert client.put("/api/v1/settings", headers=headers, json={"defaultMaxCpuPercent": 45}).status_code == 403
+        assert (
+            client.post(
+                "/api/v1/admin/users",
+                headers=headers,
+                json={
+                    "email": "unauth-op@entas.local",
+                    "display_name": "Nope",
+                    "password": "Password!2026",
+                    "role": "operator",
+                },
+            ).status_code
+            == 403
+        )
+
+    # Operator can read audit logs, see sessions, pause/resume, update settings, and revoke; cannot create admins/users
+    op_headers = {"Authorization": f"Bearer {op_token}"}
+    assert client.get("/api/v1/audit-logs", headers=op_headers).status_code == 200
+    op_dash = client.get("/api/v1/dashboard", headers=op_headers)
+    assert op_dash.status_code == 200
+    assert len(op_dash.json()["sessions"]) == 1
+    assert len(op_dash.json()["auditLogs"]) >= 1
+
     assert (
         client.post(
-            f"/api/v1/devices/{device_id}/revoke",
-            headers={"Authorization": f"Bearer {contrib_token}"},
+            "/api/v1/admin/users",
+            headers=op_headers,
+            json={
+                "email": "op2@entas.local",
+                "display_name": "Op2",
+                "password": "OperatorPassword!2026",
+                "role": "operator",
+            },
         ).status_code
         == 403
     )
 
-    # Admin pause toggle & settings update succeed
-    paused = client.post(
-        f"/api/v1/devices/{device_id}/toggle-pause",
-        headers={"Authorization": f"Bearer {admin_token}"},
-    )
+    paused = client.post(f"/api/v1/devices/{device_id}/toggle-pause", headers=op_headers)
     assert paused.status_code == 200
     assert paused.json()["status"] == "paused"
 
     updated_settings = client.put(
         "/api/v1/settings",
-        headers={"Authorization": f"Bearer {admin_token}"},
+        headers=op_headers,
         json={"defaultMaxCpuPercent": 45},
     )
     assert updated_settings.status_code == 200
     assert updated_settings.json()["settings"]["defaultMaxCpuPercent"] == 45
 
-    # Admin revokes agent session
-    revoked = client.post(
-        f"/api/v1/devices/{device_id}/revoke",
-        headers={"Authorization": f"Bearer {admin_token}"},
-    )
+    revoked = client.post(f"/api/v1/devices/{device_id}/revoke", headers=op_headers)
     assert revoked.status_code == 200
     assert revoked.json()["revoked_sessions"] == 1
 
@@ -302,15 +440,8 @@ def test_expired_agent_session_is_rejected() -> None:
 
 def test_revoked_device_cannot_reregister() -> None:
     client = TestClient(app)
-    admin = client.post(
-        "/api/v1/auth/register",
-        json={
-            "email": "admin-rev@entas.local",
-            "display_name": "Admin",
-            "password": "AdminPassword!2026",
-            "role": "admin",
-        },
-    ).json()
+    admin_token = _bootstrap_admin(client, email="admin-rev@entas.local")
+
     payload = {
         "device_fingerprint": "fp-node-revoked-check",
         "hostname": "rev-pc",
@@ -331,7 +462,7 @@ def test_revoked_device_cannot_reregister() -> None:
 
     rev = client.post(
         f"/api/v1/devices/{device_id}/revoke",
-        headers={"Authorization": f"Bearer {admin['access_token']}"},
+        headers={"Authorization": f"Bearer {admin_token}"},
     )
     assert rev.status_code == 200
 
@@ -340,21 +471,21 @@ def test_revoked_device_cannot_reregister() -> None:
 
 
 def test_concurrent_admin_bootstrap_allows_only_one_admin() -> None:
-    def attempt_register(idx: int) -> int:
+    def attempt_bootstrap(idx: int) -> int:
         with TestClient(app) as local_client:
             res = local_client.post(
-                "/api/v1/auth/register",
+                "/api/v1/auth/bootstrap-admin",
+                headers={"X-Bootstrap-Token": TEST_BOOTSTRAP_TOKEN},
                 json={
                     "email": f"race-admin-{idx}@entas.local",
                     "display_name": f"Race Admin {idx}",
                     "password": "RacePassword!2026",
-                    "role": "admin",
                 },
             )
             return res.status_code
 
     with ThreadPoolExecutor(max_workers=5) as pool:
-        statuses = list(pool.map(attempt_register, range(5)))
+        statuses = list(pool.map(attempt_bootstrap, range(5)))
 
     assert statuses.count(201) == 1
     assert statuses.count(403) == 4
@@ -380,4 +511,3 @@ def test_wallet_ledger_forbids_real_financial_value() -> None:
         with pytest.raises(IntegrityError):
             db.commit()
         db.rollback()
-

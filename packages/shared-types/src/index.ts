@@ -31,6 +31,27 @@ export interface UserSummary {
   createdAt: string;
 }
 
+export interface AuthUserProfile {
+  id: string;
+  email: string;
+  display_name: string;
+  role: UserRole;
+  is_active: boolean;
+  created_at: string;
+}
+
+export interface AuthTokenResponse {
+  access_token: string;
+  token_type: 'bearer';
+  user: AuthUserProfile;
+}
+
+export interface BootstrapStatusResponse {
+  admin_bootstrapped: boolean;
+  http_bootstrap_configured: boolean;
+  preview_claim_open?: boolean;
+}
+
 export interface GpuInfo {
   index: number;
   name: string;

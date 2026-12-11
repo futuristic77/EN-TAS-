@@ -1,33 +1,25 @@
 # Architecture générale — EN-TAS (Foundation 01)
 
-## 1. Principes directeurs
+## 1. Rôle définitif des composants
 
-1. **Indépendance plateforme** : aucune dépendance à un fournisseur cloud propriétaire ou à une plateforme d'IA générative.
-2. **Coût initial nul** : technologies open source gratuites (Next.js, React, FastAPI, PostgreSQL, Python 3.11, GitHub Actions).
-3. **Séparation claire des responsabilités** :
-   - **Frontend (`apps/web`)** : interface d'administration et de supervision.
-   - **Backend (`services/api`)** : source de vérité métier, authentification des agents, inventaire et audit.
-   - **Ordonnanceur (`services/scheduler`)** : évaluation de fraîcheur et d'éligibilité des nœuds (sans dispatch en Foundation 01).
-   - **Agent desktop (`agents/desktop`)** : logiciel autonome exécuté chez le contributeur volontaire.
-   - **Contrats partagés (`packages/shared-types`)** : types TypeScript canoniques alignés sur Pydantic et PostgreSQL.
+1. **`apps/web` (Application web Next.js de production)** : console d'administration et de supervision, authentifiée via jeton Bearer en mémoire (`Authorization: Bearer`), communiquant avec FastAPI via `/api/v1/*` (proxy Next.js `rewrites()` vers `ENTAS_API_INTERNAL_URL` ou URL HTTPS dédiée `NEXT_PUBLIC_API_URL`).
+2. **`services/api` (Backend FastAPI de production)** : source de vérité métier, authentification JWT HS256, RBAC strict, gestion des jetons d'agents révocables, inventaire et journal d'audit.
+3. **PostgreSQL 16 + Alembic** : stockage persistant de production (11 tables métier + `alembic_version`).
+4. **`agents/desktop` (Agent contributeur Windows & Linux)** : logiciel exécuté **sur les machines contributrices** (jamais sur le serveur cloud pour inspecter le visiteur). Supporte le diagnostic hors ligne (`--diagnostic --json`), le consentement explicite (`--grant-consent`) et l'arrêt d'urgence (`--emergency-stop`).
+5. **`services/scheduler` (Évaluateur de veille standby)** : évalue fraîcheur des heartbeats, statut, mode de permission, limites de ressources et exclusion des nœuds suspendus/révoqués. **`dispatch_enabled = False` strictement en Foundation 01.**
+6. **Racine Vite + Express (`server.ts`, `src/`, `vite.config.ts`)** : pont **uniquement destiné à l'aperçu de développement** sur le port `3000` (pour tester l'interface en mémoire sans PostgreSQL externe). L'application Next.js `apps/web` ne dépend pas de `server.ts`.
 
-## 2. Flux d'architecture Foundation 01
+## 2. Flux de communication de production
 
 ```text
-[Machine Contributeur]
-   └── Agent Python (diagnostic local / mode connecté avec consentement)
-          │  HTTPS + Bearer Token révocable
-          ▼
-[services/api — FastAPI] ◄────► [PostgreSQL + Alembic]
-          │
-          ├──► [services/scheduler] (lecture seule / évaluation de veille)
-          └──► [apps/web — Next.js] (supervision administrateur)
+[Navigateur opérateur / contributeur]
+   │  HTTPS + JWT en mémoire (Authorization: Bearer)
+   ▼
+[apps/web — Next.js (:3001 / Vercel)]
+   │  Proxy serveur /api/v1/* -> ENTAS_API_INTERNAL_URL (aucun secret NEXT_PUBLIC_*)
+   ▼
+[services/api — FastAPI (:8000)] ◄────► [PostgreSQL 16 + Alembic]
+   ▲
+   │  HTTPS + Bearer agent_token révocable (consentement explicite)
+[Machine Contributrice : agents/desktop (Windows / Linux)]
 ```
-
-## 3. Justification de l'ajustement structurel (aperçu racine)
-
-Pour permettre un lancement instantané en environnement léger (ou preview sur port `3000`) sans nécessiter Docker ni PostgreSQL installé localement :
-
-- `src/App.tsx` importe directement `EnTasConsole` depuis `apps/web/src/features/dashboard/EnTasConsole.tsx`, évitant toute duplication des composants UI.
-- `server.ts` implémente un pont Express exposant les routes `/api/v1/*` et capable d'invoquer `agents/desktop/src/main.py --diagnostic --json`.
-- Ce pont n'altère en rien l'autonomie de `apps/web` (Next.js) ni celle de `services/api` (FastAPI), qui restent les composants cibles pour le déploiement de production.

@@ -36,14 +36,12 @@ jobs:
 
       - name: Install, typecheck, lint, test, and build Next.js app (apps/web)
         working-directory: apps/web
-        env:
-          NODE_ENV: production
         run: |
           npm ci --no-audit --no-fund
           npm run typecheck
           npm run lint
           npm test
-          npm run build
+          NODE_ENV=production npm run build
 
   api-backend:
     name: FastAPI Backend & PostgreSQL 16 Migrations
@@ -121,6 +119,7 @@ jobs:
         env:
           DATABASE_URL: postgresql+psycopg://entas_user:entas_test_password@localhost:5432/entas_test
           ENTAS_SECRET_KEY: ci-test-secret-key-not-for-production-use-0000000000000000
+          ENTAS_BOOTSTRAP_TOKEN: ci-bootstrap-token-not-for-production-use-00000000
         run: |
           pytest services/api/tests -v
           pytest services/scheduler/tests -v

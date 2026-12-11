@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hmac
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.core.config import settings
+from app.core.config import _load_bootstrap_token, settings
 from app.core.security import (
     create_access_token,
     generate_agent_token,
@@ -30,6 +31,7 @@ from app.models.entities import (
     WalletLedger,
 )
 from app.schemas.contracts import (
+    AdminCreateUserRequest,
     AgentHeartbeatRequest,
     AgentHeartbeatResponse,
     DeviceRegisterRequest,
@@ -81,8 +83,8 @@ def register_user(db: Session, payload: UserRegisterRequest) -> tuple[User, str]
     if "@" not in normalized_email:
         raise ValueError("Invalid email address.")
 
-    if payload.role == "operator":
-        raise PermissionError("Operator role cannot be self-assigned during registration.")
+    if payload.role in ("admin", "operator"):
+        raise PermissionError("Privileged roles (admin, operator) cannot be assigned via public registration.")
 
     existing = db.scalar(select(User).where(User.email == normalized_email))
     if existing is not None:
@@ -99,16 +101,6 @@ def register_user(db: Session, payload: UserRegisterRequest) -> tuple[User, str]
     db.add(user)
     db.flush()
 
-    if payload.role == "admin":
-        try:
-            with db.begin_nested():
-                db.add(BootstrapLock(id="primary_admin", admin_user_id=user.id))
-                db.flush()
-            user.role = "admin"
-        except IntegrityError as exc:
-            db.rollback()
-            raise PermissionError("Primary administrator has already been bootstrapped.") from exc
-
     record_audit_log(
         db,
         actor_type="user",
@@ -116,11 +108,123 @@ def register_user(db: Session, payload: UserRegisterRequest) -> tuple[User, str]
         action="user.registered",
         target_resource=f"user:{user.id}",
         severity="info",
-        detail=f"Account created with role {user.role}.",
+        detail=f"Public registration completed with role {user.role}.",
     )
     db.commit()
     token = create_access_token(subject=user.id, role=user.role, secret_key=settings.secret_key)
     return user, token
+
+
+def get_bootstrap_status(db: Session) -> dict[str, bool]:
+    lock = db.get(BootstrapLock, "primary_admin")
+    configured_token = _load_bootstrap_token(settings.environment)
+    return {
+        "admin_bootstrapped": lock is not None,
+        "http_bootstrap_configured": configured_token is not None,
+    }
+
+
+def bootstrap_primary_admin(
+    db: Session,
+    *,
+    email: str,
+    display_name: str,
+    password: str,
+    provided_token: str | None = None,
+    require_token: bool = True,
+) -> tuple[User, str]:
+    if require_token:
+        configured_token = _load_bootstrap_token(settings.environment)
+        if configured_token is None:
+            raise RuntimeError(
+                "HTTP admin bootstrap is disabled: configure ENTAS_BOOTSTRAP_TOKEN (>= 16 chars) or use the server CLI."
+            )
+        if not provided_token or not hmac.compare_digest(provided_token.strip(), configured_token):
+            record_audit_log(
+                db,
+                actor_type="system",
+                actor_label="bootstrap-guard",
+                action="admin.bootstrap_rejected_invalid_token",
+                target_resource="bootstrap:primary_admin",
+                severity="security",
+                detail="Rejected primary admin bootstrap attempt with missing or invalid bootstrap token.",
+            )
+            db.commit()
+            raise PermissionError("Invalid bootstrap token.")
+
+    normalized_email = email.strip().lower()
+    if "@" not in normalized_email:
+        raise ValueError("Invalid email address.")
+    if len(password) < 12:
+        raise ValueError("Administrator password must contain at least 12 characters.")
+
+    existing = db.scalar(select(User).where(User.email == normalized_email))
+    if existing is not None:
+        raise ValueError("Email is already registered.")
+
+    user = User(
+        email=normalized_email,
+        display_name=display_name.strip(),
+        password_hash=hash_password(password),
+        role="admin",
+        is_active=True,
+    )
+    db.add(user)
+    db.flush()
+
+    try:
+        with db.begin_nested():
+            db.add(BootstrapLock(id="primary_admin", admin_user_id=user.id))
+            db.flush()
+    except IntegrityError as exc:
+        db.rollback()
+        raise PermissionError("Primary administrator has already been bootstrapped.") from exc
+
+    record_audit_log(
+        db,
+        actor_type="user",
+        actor_label=user.email,
+        action="admin.bootstrapped",
+        target_resource=f"user:{user.id}",
+        severity="security",
+        detail="Primary administrator account bootstrapped atomically.",
+    )
+    db.commit()
+    token = create_access_token(subject=user.id, role=user.role, secret_key=settings.secret_key)
+    return user, token
+
+
+def admin_create_user(db: Session, payload: AdminCreateUserRequest, *, actor_label: str) -> User:
+    normalized_email = payload.email.strip().lower()
+    if "@" not in normalized_email:
+        raise ValueError("Invalid email address.")
+
+    existing = db.scalar(select(User).where(User.email == normalized_email))
+    if existing is not None:
+        raise ValueError("Email is already registered.")
+
+    user = User(
+        email=normalized_email,
+        display_name=payload.display_name.strip(),
+        password_hash=hash_password(payload.password),
+        role=payload.role,
+        is_active=True,
+    )
+    db.add(user)
+    db.flush()
+
+    record_audit_log(
+        db,
+        actor_type="user",
+        actor_label=actor_label,
+        action="admin.user_provisioned",
+        target_resource=f"user:{user.id}",
+        severity="security",
+        detail=f"Provisioned account {user.email} with role {user.role}.",
+    )
+    db.commit()
+    db.refresh(user)
+    return user
 
 
 def authenticate_user(db: Session, email: str, password: str) -> tuple[User, str]:
@@ -441,8 +545,9 @@ def build_overview(db: Session) -> OverviewResponse:
     )
 
 
-def build_dashboard_snapshot(db: Session) -> dict[str, Any]:
+def build_dashboard_snapshot(db: Session, *, viewer_role: str = "viewer") -> dict[str, Any]:
     """Build camelCase DashboardSnapshot compatible with @entas/shared-types and apps/web."""
+    can_view_security_data = viewer_role in ("admin", "operator")
     overview = build_overview(db)
     devices = db.scalars(select(Device).order_by(Device.created_at.desc())).all()
     inventories = {hw.device_id: hw for hw in db.scalars(select(HardwareInventory)).all()}
@@ -450,8 +555,16 @@ def build_dashboard_snapshot(db: Session) -> dict[str, Any]:
     tasks = db.scalars(select(Task).order_by(Task.created_at.desc())).all()
     contributions = db.scalars(select(Contribution).order_by(Contribution.created_at.desc())).all()
     ledger = db.scalars(select(WalletLedger).order_by(WalletLedger.created_at.desc())).all()
-    sessions = db.scalars(select(AgentSession).order_by(AgentSession.issued_at.desc())).all()
-    audits = db.scalars(select(AuditLog).order_by(AuditLog.created_at.desc()).limit(50)).all()
+    sessions = (
+        db.scalars(select(AgentSession).order_by(AgentSession.issued_at.desc())).all()
+        if can_view_security_data
+        else []
+    )
+    audits = (
+        db.scalars(select(AuditLog).order_by(AuditLog.created_at.desc()).limit(50)).all()
+        if can_view_security_data
+        else []
+    )
     cfg = get_or_create_settings(db)
 
     device_names = {d.id: d.display_name for d in devices}

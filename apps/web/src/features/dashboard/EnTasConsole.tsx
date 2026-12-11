@@ -1,14 +1,18 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { ShellLayout } from '../../components/ShellLayout';
 import { useDashboardSnapshot } from '../../hooks/useDashboard';
-import { entasApi } from '../../lib/api-client';
+import { entasApi, setApiAccessToken, setUnauthorizedHandler } from '../../lib/api-client';
 import type {
+  AuthTokenResponse,
+  AuthUserProfile,
   DashboardSectionId,
   LocalDiagnosticReport,
   NetworkSettings,
 } from '../../types';
+import { AgentDiagnosticPanel } from './AgentDiagnosticPanel';
+import { AuthGate } from './AuthGate';
 import { ContributionsSection } from './ContributionsSection';
 import { DevicesSection } from './DevicesSection';
 import { EarningsSection } from './EarningsSection';
@@ -24,66 +28,61 @@ interface EnTasConsoleProps {
 
 export function EnTasConsole({ initialSection = 'overview' }: EnTasConsoleProps) {
   const [activeSection, setActiveSection] = useState<DashboardSectionId>(initialSection);
+  const [currentUser, setCurrentUser] = useState<AuthUserProfile | null>(null);
   const {
     snapshot,
     setSnapshot,
     loading,
     error: loadError,
     refresh: loadSnapshot,
-  } = useDashboardSnapshot();
+  } = useDashboardSnapshot(currentUser !== null);
+
+  const [showDiagnosticPanel, setShowDiagnosticPanel] = useState(false);
   const [localReport, setLocalReport] = useState<LocalDiagnosticReport | null>(null);
   const [busy, setBusy] = useState(false);
-  const [diagnosticRunning, setDiagnosticRunning] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setCurrentUser(null);
+      setSnapshot(null);
+      setActionError('Session expirée ou invalide. Veuillez vous reconnecter.');
+    });
+    return () => setUnauthorizedHandler(null);
+  }, [setSnapshot]);
+
+  const handleAuthenticated = (auth: AuthTokenResponse) => {
+    setApiAccessToken(auth.access_token);
+    setCurrentUser(auth.user);
+    setActionError(null);
+    setStatusMessage(`Connecté en tant que ${auth.user.display_name} (${auth.user.role}).`);
+  };
+
+  const handleLogout = () => {
+    setApiAccessToken(null);
+    setCurrentUser(null);
+    setSnapshot(null);
+    setStatusMessage(null);
+    setActionError(null);
+  };
+
+  if (currentUser === null) {
+    return <AuthGate onAuthenticated={handleAuthenticated} />;
+  }
+
+  const canManage = currentUser.role === 'admin' || currentUser.role === 'operator';
   const errorMessage = actionError ?? loadError;
-  const setErrorMessage = setActionError;
-
-  const handleRunDiagnostic = async () => {
-    setDiagnosticRunning(true);
-    setErrorMessage(null);
-    setStatusMessage(null);
-    try {
-      const report = await entasApi.runLocalDiagnostic();
-      setLocalReport(report);
-      setActiveSection('overview');
-      setStatusMessage('Diagnostic matériel local exécuté via l’agent Python.');
-      await loadSnapshot();
-    } catch (error) {
-      setErrorMessage(
-        error instanceof Error ? error.message : 'Échec du diagnostic local Python.'
-      );
-    } finally {
-      setDiagnosticRunning(false);
-    }
-  };
-
-  const handleRegisterLocalMachine = async () => {
-    setBusy(true);
-    setErrorMessage(null);
-    setStatusMessage(null);
-    try {
-      const res = await entasApi.registerLocalMachine();
-      setSnapshot(res.snapshot);
-      setStatusMessage('Machine locale enregistrée avec consentement explicite.');
-    } catch (error) {
-      setErrorMessage(
-        error instanceof Error ? error.message : 'Impossible d’enregistrer la machine locale.'
-      );
-    } finally {
-      setBusy(false);
-    }
-  };
 
   const handleTogglePause = async (deviceId: string) => {
     setBusy(true);
-    setErrorMessage(null);
+    setActionError(null);
     try {
       const res = await entasApi.toggleDevicePause(deviceId);
       setSnapshot(res.snapshot);
+      setStatusMessage('État de la machine mis à jour.');
     } catch (error) {
-      setErrorMessage(
+      setActionError(
         error instanceof Error ? error.message : 'Impossible de modifier l’état de la machine.'
       );
     } finally {
@@ -93,13 +92,13 @@ export function EnTasConsole({ initialSection = 'overview' }: EnTasConsoleProps)
 
   const handleRevokeDevice = async (deviceId: string) => {
     setBusy(true);
-    setErrorMessage(null);
+    setActionError(null);
     try {
       const res = await entasApi.revokeDevice(deviceId);
       setSnapshot(res.snapshot);
       setStatusMessage('Session de l’agent révoquée.');
     } catch (error) {
-      setErrorMessage(
+      setActionError(
         error instanceof Error ? error.message : 'Impossible de révoquer la session.'
       );
     } finally {
@@ -109,12 +108,12 @@ export function EnTasConsole({ initialSection = 'overview' }: EnTasConsoleProps)
 
   const handleClearDemo = async () => {
     setBusy(true);
-    setErrorMessage(null);
+    setActionError(null);
     try {
       const next = await entasApi.clearDemoData();
       setSnapshot(next);
     } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : 'Échec du masquage des données démo.');
+      setActionError(error instanceof Error ? error.message : 'Échec du masquage des données démo.');
     } finally {
       setBusy(false);
     }
@@ -122,12 +121,12 @@ export function EnTasConsole({ initialSection = 'overview' }: EnTasConsoleProps)
 
   const handleRestoreDemo = async () => {
     setBusy(true);
-    setErrorMessage(null);
+    setActionError(null);
     try {
       const next = await entasApi.restoreDemoData();
       setSnapshot(next);
     } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : 'Échec de la restauration démo.');
+      setActionError(error instanceof Error ? error.message : 'Échec de la restauration démo.');
     } finally {
       setBusy(false);
     }
@@ -135,14 +134,14 @@ export function EnTasConsole({ initialSection = 'overview' }: EnTasConsoleProps)
 
   const handleSaveSettings = async (updated: Partial<NetworkSettings>) => {
     setBusy(true);
-    setErrorMessage(null);
+    setActionError(null);
     setStatusMessage(null);
     try {
       const next = await entasApi.updateSettings(updated);
       setSnapshot(next);
       setStatusMessage('Paramètres réseau mis à jour.');
     } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : 'Échec de l’enregistrement.');
+      setActionError(error instanceof Error ? error.message : 'Échec de l’enregistrement.');
     } finally {
       setBusy(false);
     }
@@ -152,8 +151,9 @@ export function EnTasConsole({ initialSection = 'overview' }: EnTasConsoleProps)
     <ShellLayout
       activeSection={activeSection}
       onSelectSection={setActiveSection}
-      onRunDiagnostic={handleRunDiagnostic}
-      isDiagnosticRunning={diagnosticRunning}
+      onOpenAgentDiagnostic={() => setShowDiagnosticPanel((prev) => !prev)}
+      onLogout={handleLogout}
+      currentUser={currentUser}
       demoModeActive={snapshot?.overview.demoModeActive ?? false}
     >
       {errorMessage ? (
@@ -181,6 +181,20 @@ export function EnTasConsole({ initialSection = 'overview' }: EnTasConsoleProps)
         </div>
       ) : null}
 
+      {showDiagnosticPanel ? (
+        <AgentDiagnosticPanel
+          onReportImported={(report) => {
+            setLocalReport(report);
+            setShowDiagnosticPanel(false);
+            setActiveSection('overview');
+            setStatusMessage(
+              `Rapport client "${report.hostname}" importé localement dans votre navigateur.`
+            );
+          }}
+          onClose={() => setShowDiagnosticPanel(false)}
+        />
+      ) : null}
+
       {loading || !snapshot ? (
         <div className="space-y-4" aria-busy="true">
           <div className="h-20 bg-white border border-slate-200 rounded-lg animate-pulse" />
@@ -198,7 +212,7 @@ export function EnTasConsole({ initialSection = 'overview' }: EnTasConsoleProps)
               overview={snapshot.overview}
               demoDisclaimer={snapshot.foundationNotices.demoDisclaimer}
               localReport={localReport}
-              onRegisterLocalMachine={handleRegisterLocalMachine}
+              canManageDemo={canManage}
               onClearDemo={handleClearDemo}
               onRestoreDemo={handleRestoreDemo}
               isBusy={busy}
@@ -208,6 +222,7 @@ export function EnTasConsole({ initialSection = 'overview' }: EnTasConsoleProps)
           {activeSection === 'devices' && (
             <DevicesSection
               devices={snapshot.devices}
+              canManageDevices={canManage}
               onTogglePause={handleTogglePause}
               onRevoke={handleRevokeDevice}
               isBusy={busy}
@@ -246,6 +261,7 @@ export function EnTasConsole({ initialSection = 'overview' }: EnTasConsoleProps)
             <SettingsSection
               settings={snapshot.settings}
               sessions={snapshot.sessions}
+              canManageSettings={canManage}
               onSaveSettings={handleSaveSettings}
               onRevokeDevice={handleRevokeDevice}
               isBusy={busy}

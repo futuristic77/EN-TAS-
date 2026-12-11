@@ -7,7 +7,7 @@ interface OverviewSectionProps {
   overview: NetworkOverview;
   demoDisclaimer: string;
   localReport: LocalDiagnosticReport | null;
-  onRegisterLocalMachine: () => void;
+  canManageDemo: boolean;
   onClearDemo: () => void;
   onRestoreDemo: () => void;
   isBusy: boolean;
@@ -17,7 +17,7 @@ export function OverviewSection({
   overview,
   demoDisclaimer,
   localReport,
-  onRegisterLocalMachine,
+  canManageDemo,
   onClearDemo,
   onRestoreDemo,
   isBusy,
@@ -32,33 +32,35 @@ export function OverviewSection({
   return (
     <div className="space-y-6">
       <DataNoticeBanner
-        title={overview.demoModeActive ? 'Données de démonstration actives' : 'Données locales uniquement'}
+        title={overview.demoModeActive ? 'Données de démonstration actives (aperçu)' : 'Données réseau vérifiées'}
         message={
           overview.demoModeActive
             ? demoDisclaimer
-            : 'Les données de démonstration ont été retirées. Seules les machines enregistrées localement apparaissent.'
+            : 'Seules les machines enregistrées par leurs agents desktop avec consentement explicite apparaissent ici.'
         }
         tone={overview.demoModeActive ? 'caution' : 'neutral'}
         action={
-          overview.demoModeActive ? (
-            <button
-              type="button"
-              onClick={onClearDemo}
-              disabled={isBusy}
-              className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-md whitespace-nowrap"
-            >
-              Masquer les données démo
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={onRestoreDemo}
-              disabled={isBusy}
-              className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-md whitespace-nowrap"
-            >
-              Restaurer l’exemple démo
-            </button>
-          )
+          canManageDemo ? (
+            overview.demoModeActive ? (
+              <button
+                type="button"
+                onClick={onClearDemo}
+                disabled={isBusy}
+                className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-md whitespace-nowrap"
+              >
+                Masquer les données démo
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onRestoreDemo}
+                disabled={isBusy}
+                className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-md whitespace-nowrap"
+              >
+                Restaurer l’exemple démo
+              </button>
+            )
+          ) : undefined
         }
       />
 
@@ -103,26 +105,21 @@ export function OverviewSection({
         </div>
       </section>
 
-      {/* Local Python Agent Diagnostic Output (if run) */}
+      {/* Imported Contributor Desktop Agent Diagnostic Report */}
       {localReport ? (
         <section className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
               <h2 className="text-base font-semibold text-slate-900">
-                Résultat du diagnostic local vérifié
+                Rapport importé depuis l’agent desktop du contributeur
               </h2>
               <p className="text-xs text-slate-500 font-mono tabular-nums">
                 {localReport.hostname} · {localReport.agentFingerprint} · {formatDateTime(localReport.collectedAt)}
               </p>
             </div>
-            <button
-              type="button"
-              onClick={onRegisterLocalMachine}
-              disabled={isBusy}
-              className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-md whitespace-nowrap"
-            >
-              Enregistrer cette machine
-            </button>
+            <span className="text-xs font-mono text-teal-800 bg-teal-50 border border-teal-200 px-2.5 py-1 rounded">
+              Mode hors ligne vérifié ({localReport.mode})
+            </span>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2 border-t border-slate-100 text-sm">
@@ -168,7 +165,7 @@ export function OverviewSection({
 
         {overview.recentAuditLogs.length === 0 ? (
           <div className="p-8 text-center text-sm text-slate-500">
-            Aucun événement enregistré pour le moment. Lancez un diagnostic local pour inspecter cet hôte.
+            Aucun événement d’audit visible pour votre niveau de rôle ou aucune activité enregistrée.
           </div>
         ) : (
           <div className="divide-y divide-slate-100">

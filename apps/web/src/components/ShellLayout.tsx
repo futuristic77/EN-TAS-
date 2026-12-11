@@ -7,13 +7,14 @@ import {
   HardDrive,
   Layers,
   ListChecks,
+  LogOut,
   Menu,
   Network,
   Settings,
   Wallet,
   X,
 } from 'lucide-react';
-import type { DashboardSectionId } from '../types';
+import type { AuthUserProfile, DashboardSectionId } from '../types';
 
 export interface NavItem {
   id: DashboardSectionId;
@@ -57,8 +58,9 @@ function renderNavIcon(id: DashboardSectionId) {
 interface ShellLayoutProps {
   activeSection: DashboardSectionId;
   onSelectSection: (section: DashboardSectionId) => void;
-  onRunDiagnostic: () => void;
-  isDiagnosticRunning: boolean;
+  onOpenAgentDiagnostic: () => void;
+  onLogout: () => void;
+  currentUser: AuthUserProfile;
   demoModeActive: boolean;
   children: React.ReactNode;
 }
@@ -66,8 +68,9 @@ interface ShellLayoutProps {
 export function ShellLayout({
   activeSection,
   onSelectSection,
-  onRunDiagnostic,
-  isDiagnosticRunning,
+  onOpenAgentDiagnostic,
+  onLogout,
+  currentUser,
   demoModeActive,
   children,
 }: ShellLayoutProps) {
@@ -186,14 +189,29 @@ export function ShellLayout({
             </div>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2.5 shrink-0">
+            <span className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-mono text-slate-700 bg-slate-100 rounded-md">
+              <span>{currentUser.display_name}</span>
+              <span className="text-slate-400">·</span>
+              <span className="font-semibold text-teal-800">{currentUser.role}</span>
+            </span>
+
             <button
               type="button"
-              onClick={onRunDiagnostic}
-              disabled={isDiagnosticRunning}
-              className="px-4 py-2 text-xs sm:text-sm font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-60 rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700 focus-visible:ring-offset-2"
+              onClick={onOpenAgentDiagnostic}
+              className="px-3.5 py-2 text-xs sm:text-sm font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700 focus-visible:ring-offset-2"
             >
-              {isDiagnosticRunning ? 'Analyse locale…' : 'Diagnostic local'}
+              Diagnostic agent
+            </button>
+
+            <button
+              type="button"
+              onClick={onLogout}
+              title="Se déconnecter"
+              aria-label="Se déconnecter"
+              className="p-2 text-slate-600 hover:text-slate-900 border border-slate-200 hover:bg-slate-50 rounded-md transition-colors"
+            >
+              <LogOut className="w-4 h-4" aria-hidden="true" />
             </button>
           </div>
         </header>
