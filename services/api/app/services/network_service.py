@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hmac
+import secrets
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -466,6 +467,258 @@ def revoke_device_sessions(db: Session, device_id: str, actor_label: str = "oper
     )
     db.commit()
     return {"device_id": device.id, "revoked_sessions": len(active_sessions), "status": device.status}
+
+
+def clear_demo_data(db: Session, *, actor_label: str = "operator") -> dict[str, Any]:
+    """Remove only demo rows (is_demo=True) while preserving all real devices and records."""
+    demo_device_ids = db.scalars(select(Device.id).where(Device.is_demo.is_(True))).all()
+
+    db.execute(delete(ResourceMetric).where(ResourceMetric.is_demo.is_(True)))
+    db.execute(delete(Contribution).where(Contribution.is_demo.is_(True)))
+    db.execute(delete(Task).where(Task.is_demo.is_(True)))
+    db.execute(delete(AuditLog).where(AuditLog.is_demo.is_(True)))
+
+    if demo_device_ids:
+        db.execute(delete(WalletLedger).where(WalletLedger.device_id.in_(demo_device_ids)))
+        db.execute(delete(AgentSession).where(AgentSession.device_id.in_(demo_device_ids)))
+        db.execute(delete(HardwareInventory).where(HardwareInventory.device_id.in_(demo_device_ids)))
+        db.execute(delete(Device).where(Device.id.in_(demo_device_ids)))
+
+    db.execute(delete(WalletLedger).where(WalletLedger.id.like("demo-%")))
+
+    record_audit_log(
+        db,
+        actor_type="user",
+        actor_label=actor_label,
+        action="demo.cleared",
+        target_resource="cluster:en-tas",
+        severity="info",
+        detail="Données de démonstration retirées.",
+        is_demo=False,
+    )
+    db.commit()
+    return {"cleared_demo_devices": len(demo_device_ids)}
+
+
+def restore_demo_data(db: Session, *, actor_label: str = "operator") -> dict[str, Any]:
+    """Idempotently seed Foundation 01 demo example records without altering real data."""
+    now = _utcnow()
+
+    demo_specs = [
+        {
+            "id": "demo-dev-abj-01",
+            "fp": "entas-fp-demo-abidjan-lab-01",
+            "host": "abj-campus-node-01",
+            "name": "Abidjan Lab Workstation 01 (Démo)",
+            "os_family": "linux",
+            "os_version": "Ubuntu 24.04 LTS",
+            "status": "online",
+            "mode": "connected_idle",
+            "hb": now - timedelta(minutes=1),
+            "uptime": 14820,
+            "hw": {
+                "id": "demo-hw-01",
+                "cpu_model": "AMD Ryzen 7 5700X",
+                "arch": "x86_64",
+                "phys": 8,
+                "threads": 16,
+                "ram_total": 32768,
+                "ram_avail": 22400,
+                "gpus": [
+                    {
+                        "index": 0,
+                        "name": "NVIDIA GeForce RTX 3060",
+                        "vendor": "NVIDIA",
+                        "vram_mb": 12288,
+                        "driver_version": "550.54",
+                        "verified": True,
+                    }
+                ],
+                "cpu_pct": 50,
+                "ram_pct": 50,
+                "gpu_pct": 60,
+            },
+        },
+        {
+            "id": "demo-dev-abj-02",
+            "fp": "entas-fp-demo-yopougon-cyber-02",
+            "host": "cyber-station-04",
+            "name": "Station Cybercafé 04 (Démo)",
+            "os_family": "windows",
+            "os_version": "Windows 11 Pro 23H2",
+            "status": "online",
+            "mode": "connected_idle",
+            "hb": now - timedelta(minutes=2),
+            "uptime": 7340,
+            "hw": {
+                "id": "demo-hw-02",
+                "cpu_model": "Intel Core i5-12400F",
+                "arch": "AMD64",
+                "phys": 6,
+                "threads": 12,
+                "ram_total": 16384,
+                "ram_avail": 9800,
+                "gpus": [
+                    {
+                        "index": 0,
+                        "name": "NVIDIA GeForce GTX 1660 Super",
+                        "vendor": "NVIDIA",
+                        "vram_mb": 6144,
+                        "driver_version": "546.33",
+                        "verified": True,
+                    }
+                ],
+                "cpu_pct": 40,
+                "ram_pct": 45,
+                "gpu_pct": 50,
+            },
+        },
+        {
+            "id": "demo-dev-dkr-03",
+            "fp": "entas-fp-demo-student-laptop-03",
+            "host": "etudiant-laptop-03",
+            "name": "Laptop Étudiant 03 (Démo)",
+            "os_family": "linux",
+            "os_version": "Debian 12 Bookworm",
+            "status": "offline",
+            "mode": "diagnostic_only",
+            "hb": now - timedelta(minutes=95),
+            "uptime": 0,
+            "hw": {
+                "id": "demo-hw-03",
+                "cpu_model": "Intel Core i5-1135G7",
+                "arch": "x86_64",
+                "phys": 4,
+                "threads": 8,
+                "ram_total": 16384,
+                "ram_avail": 10200,
+                "gpus": [],
+                "cpu_pct": 30,
+                "ram_pct": 40,
+                "gpu_pct": 0,
+            },
+        },
+    ]
+
+    for spec in demo_specs:
+        existing_dev = db.get(Device, spec["id"]) or db.scalar(
+            select(Device).where(Device.device_fingerprint == spec["fp"])
+        )
+        if existing_dev is None:
+            dev = Device(
+                id=spec["id"],
+                device_fingerprint=spec["fp"],
+                hostname=spec["host"],
+                display_name=spec["name"],
+                os_family=spec["os_family"],
+                os_version=spec["os_version"],
+                status=spec["status"],
+                permission_mode=spec["mode"],
+                agent_version="0.1.0",
+                is_demo=True,
+                last_heartbeat_at=spec["hb"],
+                uptime_seconds=spec["uptime"],
+            )
+            db.add(dev)
+            db.flush()
+            hw = spec["hw"]
+            db.add(
+                HardwareInventory(
+                    id=hw["id"],
+                    device_id=dev.id,
+                    cpu_model=hw["cpu_model"],
+                    cpu_architecture=hw["arch"],
+                    cpu_cores_physical=hw["phys"],
+                    cpu_threads_logical=hw["threads"],
+                    ram_total_mb=hw["ram_total"],
+                    ram_available_mb=hw["ram_avail"],
+                    gpus_json=hw["gpus"],
+                    allowed_cpu_percent=hw["cpu_pct"],
+                    allowed_ram_percent=hw["ram_pct"],
+                    allowed_gpu_percent=hw["gpu_pct"],
+                    verified_at=spec["hb"],
+                )
+            )
+
+    if db.get(ResourceMetric, "demo-met-01") is None and db.get(Device, "demo-dev-abj-01") is not None:
+        db.add(
+            ResourceMetric(
+                id="demo-met-01",
+                device_id="demo-dev-abj-01",
+                recorded_at=now - timedelta(minutes=1),
+                cpu_usage_percent=18.4,
+                ram_usage_percent=31.6,
+                gpu_usage_percent=4.0,
+                temperature_celsius=48.0,
+                is_demo=True,
+            )
+        )
+
+    if db.get(Task, "demo-task-01") is None:
+        db.add(
+            Task(
+                id="demo-task-01",
+                task_code="TASK-F01-0001",
+                task_type="diagnostic_probe",
+                status="draft",
+                note="Modèle préparatoire Foundation 01 — aucune exécution distante active.",
+                is_demo=True,
+            )
+        )
+
+    if db.get(Contribution, "demo-contrib-01") is None and db.get(Device, "demo-dev-abj-01") is not None:
+        db.add(
+            Contribution(
+                id="demo-contrib-01",
+                device_id="demo-dev-abj-01",
+                period_start=now - timedelta(hours=4),
+                period_end=now - timedelta(minutes=1),
+                uptime_minutes=239,
+                authorized_cpu_percent=50,
+                authorized_ram_percent=50,
+                authorized_gpu_percent=60,
+                status="recorded_demo",
+                is_demo=True,
+            )
+        )
+
+    if db.get(WalletLedger, "demo-ledger-01") is None:
+        db.add(
+            WalletLedger(
+                id="demo-ledger-01",
+                device_id="demo-dev-abj-01" if db.get(Device, "demo-dev-abj-01") else None,
+                entry_type="payout_disabled",
+                amount_minor_units=0,
+                currency_code="NONE",
+                is_real_financial_value=False,
+                description="Structure comptable préparée (Foundation 01). Paiements et gains désactivés.",
+            )
+        )
+
+    if db.get(AgentSession, "demo-sess-01") is None and db.get(Device, "demo-dev-abj-01") is not None:
+        db.add(
+            AgentSession(
+                id="demo-sess-01",
+                device_id="demo-dev-abj-01",
+                token_hash=hash_agent_token(secrets.token_urlsafe(32)),
+                token_prefix="demo_preview",
+                issued_at=now - timedelta(hours=4),
+                expires_at=now - timedelta(minutes=1),
+            )
+        )
+
+    record_audit_log(
+        db,
+        actor_type="user",
+        actor_label=actor_label,
+        action="demo.restored",
+        target_resource="cluster:en-tas",
+        severity="info",
+        detail="Exemple de démonstration Foundation 01 restauré.",
+        is_demo=False,
+    )
+    db.commit()
+    return {"restored": True}
 
 
 def get_or_create_settings(db: Session) -> NetworkSetting:

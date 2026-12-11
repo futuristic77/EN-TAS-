@@ -20,6 +20,7 @@ from sqlalchemy.exc import IntegrityError
 from app.core.config import _load_bootstrap_token, _load_cors_origins, _load_secret_key
 from app.core.database import Base, SessionLocal, engine
 from app.core.security import create_access_token, hash_password, verify_access_token, verify_password
+from app.core.startup import run_migrations, verify_database_ready
 from app.main import app
 from app.models.entities import AgentSession, BootstrapLock, User, WalletLedger
 
@@ -46,6 +47,15 @@ def test_production_secret_key_bootstrap_and_cors_validation(monkeypatch: pytest
 
     monkeypatch.setenv("ENTAS_SECRET_KEY", "a" * 64)
     assert _load_secret_key("production") == "a" * 64
+
+    monkeypatch.setenv("ENTAS_SECRET_KEY", "short-weak-key")
+    with pytest.raises(RuntimeError):
+        _load_secret_key("development")
+
+    monkeypatch.setenv("ENTAS_SECRET_KEY", "CHANGE_ME_PLACEHOLDER")
+    dev_generated = _load_secret_key("development")
+    assert len(dev_generated) == 64
+    assert not dev_generated.startswith("CHANGE_ME")
 
     monkeypatch.delenv("ENTAS_BOOTSTRAP_TOKEN", raising=False)
     assert _load_bootstrap_token("production") is None
@@ -511,3 +521,93 @@ def test_wallet_ledger_forbids_real_financial_value() -> None:
         with pytest.raises(IntegrityError):
             db.commit()
         db.rollback()
+
+
+def test_demo_restore_and_clear_preserve_real_devices_and_enforce_rbac() -> None:
+    client = TestClient(app)
+    assert client.post("/api/v1/demo/restore").status_code == 401
+    assert client.post("/api/v1/demo/clear").status_code == 401
+
+    admin_token = _bootstrap_admin(client, email="admin-demo@entas.local")
+    contrib_token = client.post(
+        "/api/v1/auth/register",
+        json={
+            "email": "contrib-demo@entas.local",
+            "display_name": "Contrib Demo",
+            "password": "ContribPassword!2026",
+            "role": "contributor",
+        },
+    ).json()["access_token"]
+
+    assert client.post("/api/v1/demo/restore", headers={"Authorization": f"Bearer {contrib_token}"}).status_code == 403
+    assert client.post("/api/v1/demo/clear", headers={"Authorization": f"Bearer {contrib_token}"}).status_code == 403
+
+    real_reg = client.post(
+        "/api/v1/devices/register",
+        json={
+            "device_fingerprint": "fp-real-node-preserved-01",
+            "hostname": "real-node-01",
+            "os_family": "linux",
+            "os_version": "Ubuntu 24.04",
+            "explicit_consent_granted": True,
+            "hardware": {
+                "cpu_model": "AMD Ryzen 9",
+                "cpu_architecture": "x86_64",
+                "cpu_threads_logical": 16,
+                "ram_total_mb": 32768,
+                "gpus": [],
+            },
+        },
+    )
+    assert real_reg.status_code == 201
+    real_device_id = real_reg.json()["device_id"]
+
+    restored = client.post("/api/v1/demo/restore", headers={"Authorization": f"Bearer {admin_token}"})
+    assert restored.status_code == 200
+    restored_snap = restored.json()
+    assert restored_snap["overview"]["demoModeActive"] is True
+    assert any(d["id"] == real_device_id for d in restored_snap["devices"])
+    assert any(d["origin"] == "demo" for d in restored_snap["devices"])
+
+    cleared = client.post("/api/v1/demo/clear", headers={"Authorization": f"Bearer {admin_token}"})
+    assert cleared.status_code == 200
+    cleared_snap = cleared.json()
+    assert cleared_snap["overview"]["demoModeActive"] is False
+    assert all(d["origin"] != "demo" for d in cleared_snap["devices"])
+    assert any(d["id"] == real_device_id for d in cleared_snap["devices"])
+
+
+def test_alembic_migrations_and_baseline_stamping(tmp_path: Path) -> None:
+    fresh_url = f"sqlite+pysqlite:///{tmp_path / 'fresh.db'}"
+    run_migrations(fresh_url)
+    verify_database_ready(fresh_url)
+
+    # Pre-existing schema without alembic_version should stamp cleanly and preserve data
+    from sqlalchemy import create_engine, text
+
+    pre_url = f"sqlite+pysqlite:///{tmp_path / 'preexisting.db'}"
+    pre_engine = create_engine(pre_url, future=True)
+    try:
+        Base.metadata.create_all(bind=pre_engine)
+        with pre_engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO users (id, email, display_name, password_hash, role, is_active, created_at, updated_at) "
+                    "VALUES ('u-pre', 'pre@entas.local', 'Pre', 'pbkdf2_sha256$1$s$h', 'viewer', 1, '2026-12-11T00:00:00Z', '2026-12-11T00:00:00Z')"
+                )
+            )
+    finally:
+        pre_engine.dispose()
+
+    run_migrations(pre_url)
+    verify_database_ready(pre_url)
+
+    check_engine = create_engine(pre_url, future=True)
+    try:
+        with check_engine.connect() as conn:
+            email = conn.execute(text("SELECT email FROM users WHERE id = 'u-pre'")).scalar()
+            rev = conn.execute(text("SELECT version_num FROM alembic_version LIMIT 1")).scalar()
+            assert email == "pre@entas.local"
+            assert rev == "0001_initial_schema"
+    finally:
+        check_engine.dispose()

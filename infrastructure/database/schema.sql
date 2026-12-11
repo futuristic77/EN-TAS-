@@ -2,6 +2,8 @@
 -- EN-TAS — Distributed Computing Network
 -- Reference PostgreSQL Schema (Foundation 01)
 -- Aligned 1:1 with services/api/app/models/entities.py and Alembic 0001.
+-- Note: Runtime & Docker initialization use Alembic (python -m app.cli migrate)
+-- as the single source of truth so alembic_version stays consistent.
 -- Uses VARCHAR(36) UUID strings for seamless PostgreSQL & SQLite parity.
 -- ============================================================================
 

@@ -1,7 +1,7 @@
 # Documentation API REST — EN-TAS (Foundation 01)
 
 Base URL par défaut (FastAPI) : `http://localhost:8000/api/v1`  
-Proxy intégré côté Next.js (`apps/web`) : `/api/v1/*` -> `${ENTAS_API_INTERNAL_URL}/api/v1/*`  
+Proxy runtime Next.js (`apps/web`) : `/api/v1/*` (`src/app/api/v1/[...path]/route.ts`) -> `${ENTAS_API_INTERNAL_URL}/api/v1/*`  
 Documentation OpenAPI interactive : `http://localhost:8000/api/v1/docs`
 
 ## Authentification, Bootstrap & Matrice RBAC
@@ -20,6 +20,7 @@ Documentation OpenAPI interactive : `http://localhost:8000/api/v1/docs`
 | `GET /api/v1/audit-logs` | Non (`401`) | Non (`403`) | Oui | Oui | — |
 | `POST /api/v1/devices/{id}/toggle-pause` | Non (`401`) | Non (`403`) | Oui | Oui | — |
 | `POST /api/v1/devices/{id}/revoke` | Non (`401`) | Non (`403`) | Oui | Oui | — |
+| `POST /api/v1/demo/clear`, `/demo/restore` | Non (`401`) | Non (`403`) | Oui | Oui | — |
 | `PUT /api/v1/settings` | Non (`401`) | Non (`403`) | Oui | Oui | — |
 | `POST /api/v1/devices/register` | Consentement explicite requis | — | — | — | Oui |
 | `POST /api/v1/agents/heartbeat` | Non (`401`) | — | — | — | Oui |

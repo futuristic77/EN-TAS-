@@ -4,7 +4,7 @@
 
 ```bash
 cp .env.example .env
-# Éditer .env : définir POSTGRES_PASSWORD, ENTAS_SECRET_KEY (>=32 chars) et ENTAS_BOOTSTRAP_TOKEN (>=16 chars)
+# Éditer .env : définir POSTGRES_PASSWORD, ENTAS_SECRET_KEY (>=32 chars aléatoires) et ENTAS_BOOTSTRAP_TOKEN (>=16 chars)
 docker compose -f infrastructure/docker/docker-compose.yml up --build -d
 
 # Initialiser le premier administrateur côté serveur (atomique) :
@@ -15,10 +15,12 @@ docker compose -f infrastructure/docker/docker-compose.yml exec api \
   --password "MotDePasseRobuste12+"
 ```
 
+Note : le conteneur `api` exécute automatiquement `python -m app.cli migrate` (attente PostgreSQL + `alembic upgrade head`) avant le démarrage d'Uvicorn. En développement local SQLite hors Docker, lancez `cd services/api && python -m app.cli migrate` avant de démarrer l'API.
+
 Services exposés :
 - PostgreSQL : `localhost:5432`
 - API FastAPI : `http://localhost:8000/api/v1/docs`
-- Web Next.js : `http://localhost:3001` (relaye `/api/v1/*` vers `http://api:8000/api/v1/*` via `ENTAS_API_INTERNAL_URL`)
+- Web Next.js : `http://localhost:3001` (relaye `/api/v1/*` au runtime vers `ENTAS_API_INTERNAL_URL`, soit `http://api:8000` dans Docker)
 
 ## Option B : Frontend sur Vercel + Backend séparé
 

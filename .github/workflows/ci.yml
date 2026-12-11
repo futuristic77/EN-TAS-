@@ -20,6 +20,15 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Install, typecheck, lint, test, and build Next.js app standalone (apps/web)
+        working-directory: apps/web
+        run: |
+          npm ci --no-audit --no-fund
+          npm run typecheck
+          npm run lint
+          npm test
+          NODE_ENV=production npm run build
+
       - name: Install root preview & test dependencies
         run: npm ci --no-audit --no-fund
 
@@ -33,15 +42,6 @@ jobs:
 
       - name: Build root preview bundle
         run: npm run build
-
-      - name: Install, typecheck, lint, test, and build Next.js app (apps/web)
-        working-directory: apps/web
-        run: |
-          npm ci --no-audit --no-fund
-          npm run typecheck
-          npm run lint
-          npm test
-          NODE_ENV=production npm run build
 
   api-backend:
     name: FastAPI Backend & PostgreSQL 16 Migrations
@@ -76,13 +76,13 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run Alembic migrations & verify PostgreSQL 16 schema and constraints
+      - name: Run CLI migrations & verify PostgreSQL 16 schema and constraints
         working-directory: services/api
         env:
           DATABASE_URL: postgresql+psycopg://entas_user:entas_test_password@localhost:5432/entas_test
           ENTAS_SECRET_KEY: ci-test-secret-key-not-for-production-use-0000000000000000
         run: |
-          alembic upgrade head
+          python -m app.cli migrate --timeout 30
           python - <<'EOF'
           import os
           from sqlalchemy import create_engine, inspect, text
@@ -123,6 +123,161 @@ jobs:
         run: |
           pytest services/api/tests -v
           pytest services/scheduler/tests -v
+
+  fullstack-proxy-integration:
+    name: Fullstack Integration (Next.js Prod -> FastAPI -> PostgreSQL 16)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: entas_e2e
+          POSTGRES_USER: entas_user
+          POSTGRES_PASSWORD: entas_e2e_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js & Python
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Next.js and FastAPI dependencies
+        run: |
+          npm --prefix apps/web ci --no-audit --no-fund
+          pip install -r services/api/requirements.txt
+
+      - name: Build Next.js production app without ENTAS_API_INTERNAL_URL baked in
+        working-directory: apps/web
+        run: NODE_ENV=production npm run build
+
+      - name: Migrate PostgreSQL 16, bootstrap admin via CLI, and run live Next.js -> FastAPI E2E checks
+        env:
+          ENTAS_ENV: production
+          DATABASE_URL: postgresql+psycopg://entas_user:entas_e2e_password@localhost:5432/entas_e2e
+          ENTAS_SECRET_KEY: ci-e2e-production-secret-key-0123456789abcdef0123456789abcdef
+          ENTAS_BOOTSTRAP_TOKEN: ci-e2e-bootstrap-token-0123456789abcdef
+          ENTAS_CORS_ORIGINS: http://127.0.0.1:3001
+        run: |
+          python - <<'PYEOF'
+          import json, os, subprocess, time, urllib.error, urllib.request
+
+          env_api = os.environ.copy()
+          subprocess.run(["python", "-m", "app.cli", "migrate", "--timeout", "30"], cwd="services/api", env=env_api, check=True)
+          subprocess.run(
+              [
+                  "python", "-m", "app.cli", "bootstrap-admin",
+                  "--email", "admin@entas.local",
+                  "--display-name", "Admin CI",
+                  "--password", "AdminCiPassword!2026",
+              ],
+              cwd="services/api",
+              env=env_api,
+              check=True,
+          )
+
+          env_web = os.environ.copy()
+          env_web["ENTAS_API_INTERNAL_URL"] = "http://127.0.0.1:8001"
+
+          api_proc = subprocess.Popen(
+              ["uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8001"],
+              cwd="services/api",
+              env=env_api,
+          )
+          web_proc = subprocess.Popen(
+              ["npm", "--prefix", "apps/web", "run", "start", "--", "-p", "3001", "-H", "127.0.0.1"],
+              env=env_web,
+          )
+
+          def call(url, method="GET", body=None, headers=None):
+              h = {"Content-Type": "application/json"}
+              if headers:
+                  h.update(headers)
+              data = json.dumps(body).encode() if body is not None else None
+              req = urllib.request.Request(url, data=data, headers=h, method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=5) as resp:
+                      return resp.status, resp.read().decode()
+              except urllib.error.HTTPError as err:
+                  return err.code, err.read().decode()
+
+          try:
+              for _ in range(30):
+                  try:
+                      s1, _ = call("http://127.0.0.1:8001/api/v1/health")
+                      s2, _ = call("http://127.0.0.1:3001/")
+                      if s1 == 200 and s2 == 200:
+                          break
+                  except Exception:
+                      time.sleep(0.5)
+
+              for path in ("/", "/devices", "/hardware", "/network", "/tasks", "/contributions", "/earnings", "/settings"):
+                  st, html = call(f"http://127.0.0.1:3001{path}")
+                  assert st == 200 and "<html" in html.lower(), f"Route {path} failed: {st}"
+
+              st, health = call("http://127.0.0.1:3001/api/v1/health")
+              assert st == 200 and json.loads(health)["status"] == "ok"
+
+              st, _ = call("http://127.0.0.1:3001/api/v1/dashboard")
+              assert st == 401
+
+              st, _ = call(
+                  "http://127.0.0.1:3001/api/v1/auth/bootstrap-admin",
+                  "POST",
+                  {"email": "dup@entas.local", "display_name": "Dup", "password": "DupPassword!2026"},
+                  {"X-Bootstrap-Token": os.environ["ENTAS_BOOTSTRAP_TOKEN"]},
+              )
+              assert st == 403
+
+              st, adm_raw = call(
+                  "http://127.0.0.1:3001/api/v1/auth/login",
+                  "POST",
+                  {"email": "admin@entas.local", "password": "AdminCiPassword!2026"},
+              )
+              assert st == 200
+              adm_tok = json.loads(adm_raw)["access_token"]
+
+              st, con_raw = call(
+                  "http://127.0.0.1:3001/api/v1/auth/register",
+                  "POST",
+                  {"email": "contrib@entas.local", "display_name": "Contrib", "password": "ContribPassword!2026", "role": "contributor"},
+              )
+              assert st == 201
+              con_tok = json.loads(con_raw)["access_token"]
+
+              st, con_dash = call("http://127.0.0.1:3001/api/v1/dashboard", headers={"Authorization": f"Bearer {con_tok}"})
+              assert st == 200 and json.loads(con_dash)["sessions"] == []
+
+              st, _ = call("http://127.0.0.1:3001/api/v1/demo/restore", "POST", headers={"Authorization": f"Bearer {con_tok}"})
+              assert st == 403
+
+              st, restored = call("http://127.0.0.1:3001/api/v1/demo/restore", "POST", headers={"Authorization": f"Bearer {adm_tok}"})
+              assert st == 200 and json.loads(restored)["overview"]["demoModeActive"] is True
+
+              st, paused = call("http://127.0.0.1:3001/api/v1/devices/demo-dev-abj-01/toggle-pause", "POST", headers={"Authorization": f"Bearer {adm_tok}"})
+              assert st == 200 and json.loads(paused)["status"] == "paused"
+
+              st, cleared = call("http://127.0.0.1:3001/api/v1/demo/clear", "POST", headers={"Authorization": f"Bearer {adm_tok}"})
+              assert st == 200 and json.loads(cleared)["overview"]["demoModeActive"] is False
+              print("Fullstack Next.js (prod, runtime ENTAS_API_INTERNAL_URL=:8001) -> FastAPI -> PostgreSQL 16 integration PASSED.")
+          finally:
+              web_proc.terminate()
+              api_proc.terminate()
+              web_proc.wait(timeout=5)
+              api_proc.wait(timeout=5)
+          PYEOF
 
   desktop-agent-matrix:
     name: Desktop Agent (${{ matrix.os }})

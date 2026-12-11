@@ -385,6 +385,24 @@ def get_network_settings(
     }
 
 
+@router.post("/demo/clear", tags=["Demo", "Security"])
+def clear_demo(
+    operator: User = Depends(require_operator_or_admin),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    network_service.clear_demo_data(db, actor_label=operator.email)
+    return network_service.build_dashboard_snapshot(db, viewer_role=operator.role)
+
+
+@router.post("/demo/restore", tags=["Demo", "Security"])
+def restore_demo(
+    operator: User = Depends(require_operator_or_admin),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    network_service.restore_demo_data(db, actor_label=operator.email)
+    return network_service.build_dashboard_snapshot(db, viewer_role=operator.role)
+
+
 @router.put("/settings", tags=["Settings", "Security"])
 def update_network_settings(
     payload: NetworkSettingsUpdateRequest,
