@@ -63,7 +63,8 @@ def _build_alembic_config(database_url: str, alembic_ini_path: Path | None = Non
     ini_path = alembic_ini_path or DEFAULT_ALEMBIC_INI
     cfg = Config(str(ini_path))
     cfg.set_main_option("script_location", str(API_ROOT / "migrations"))
-    cfg.set_main_option("sqlalchemy.url", database_url)
+    cfg.set_main_option("sqlalchemy.url", database_url.replace("%", "%%"))
+    cfg.attributes["explicit_sqlalchemy_url"] = database_url
     return cfg
 
 
@@ -78,6 +79,7 @@ def run_migrations(database_url: str, alembic_ini_path: Path | None = None) -> N
     connect_args = {"check_same_thread": False} if database_url.startswith("sqlite") else {}
     probe_engine = create_engine(database_url, connect_args=connect_args, future=True)
     cfg = _build_alembic_config(database_url, alembic_ini_path)
+    needs_baseline_stamp = False
 
     try:
         insp = inspect(probe_engine)
@@ -90,9 +92,12 @@ def run_migrations(database_url: str, alembic_ini_path: Path | None = None) -> N
                 has_alembic_revision = bool(rev)
 
         if not has_alembic_revision and REQUIRED_TABLES.issubset(existing_tables):
-            command.stamp(cfg, "0001_initial_schema")
+            needs_baseline_stamp = True
     finally:
         probe_engine.dispose()
+
+    if needs_baseline_stamp:
+        command.stamp(cfg, "0001_initial_schema")
 
     command.upgrade(cfg, "head")
 

@@ -20,7 +20,7 @@ from sqlalchemy.exc import IntegrityError
 from app.core.config import _load_bootstrap_token, _load_cors_origins, _load_secret_key
 from app.core.database import Base, SessionLocal, engine
 from app.core.security import create_access_token, hash_password, verify_access_token, verify_password
-from app.core.startup import run_migrations, verify_database_ready
+from app.core.startup import REQUIRED_TABLES, run_migrations, verify_database_ready
 from app.main import app
 from app.models.entities import AgentSession, BootstrapLock, User, WalletLedger
 
@@ -577,14 +577,33 @@ def test_demo_restore_and_clear_preserve_real_devices_and_enforce_rbac() -> None
     assert any(d["id"] == real_device_id for d in cleared_snap["devices"])
 
 
-def test_alembic_migrations_and_baseline_stamping(tmp_path: Path) -> None:
+def test_alembic_migrations_and_baseline_stamping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy import create_engine, inspect, text
+
+    # Explicit PostgreSQL DATABASE_URL must NOT hijack an explicit SQLite run_migrations() target
+    monkeypatch.setenv(
+        "DATABASE_URL",
+        "postgresql+psycopg://entas_user:unused@127.0.0.1:59999/entas_isolated_guard",
+    )
+
     fresh_url = f"sqlite+pysqlite:///{tmp_path / 'fresh.db'}"
     run_migrations(fresh_url)
     verify_database_ready(fresh_url)
 
-    # Pre-existing schema without alembic_version should stamp cleanly and preserve data
-    from sqlalchemy import create_engine, text
+    fresh_engine = create_engine(fresh_url, future=True)
+    try:
+        sqlite_tables = set(inspect(fresh_engine).get_table_names())
+        assert REQUIRED_TABLES.issubset(sqlite_tables)
+        assert "alembic_version" in sqlite_tables
+        with fresh_engine.connect() as conn:
+            rev = conn.execute(text("SELECT version_num FROM alembic_version LIMIT 1")).scalar()
+            assert rev == "0001_initial_schema"
+    finally:
+        fresh_engine.dispose()
 
+    # Pre-existing schema without alembic_version should stamp cleanly and preserve data
     pre_url = f"sqlite+pysqlite:///{tmp_path / 'preexisting.db'}"
     pre_engine = create_engine(pre_url, future=True)
     try:
@@ -611,3 +630,51 @@ def test_alembic_migrations_and_baseline_stamping(tmp_path: Path) -> None:
             assert rev == "0001_initial_schema"
     finally:
         check_engine.dispose()
+
+
+def test_run_migrations_sqlite_does_not_alter_active_database_url() -> None:
+    """When DATABASE_URL is configured (e.g. PostgreSQL 16 in CI), SQLite migration stays isolated."""
+    from tempfile import TemporaryDirectory
+    from sqlalchemy import create_engine, inspect, text
+
+    active_database_url = os.environ["DATABASE_URL"]
+    sentinel_id = "sentinel-isolation-user"
+    with SessionLocal() as db:
+        db.add(
+            User(
+                id=sentinel_id,
+                email="sentinel@entas.local",
+                display_name="Sentinel",
+                password_hash=hash_password("SentinelPass!2026"),
+                role="viewer",
+                is_active=True,
+            )
+        )
+        db.commit()
+
+    with TemporaryDirectory() as tmpdir:
+        isolated_url = f"sqlite+pysqlite:///{Path(tmpdir) / 'isolated.db'}"
+        run_migrations(isolated_url)
+        verify_database_ready(isolated_url)
+
+        isolated_engine = create_engine(isolated_url, future=True)
+        try:
+            tables = set(inspect(isolated_engine).get_table_names())
+            assert REQUIRED_TABLES.issubset(tables)
+            assert "alembic_version" in tables
+            with isolated_engine.connect() as conn:
+                rev = conn.execute(text("SELECT version_num FROM alembic_version LIMIT 1")).scalar()
+                isolated_users = conn.execute(text("SELECT COUNT(*) FROM users")).scalar()
+                assert rev == "0001_initial_schema"
+                assert isolated_users == 0
+        finally:
+            isolated_engine.dispose()
+
+    assert os.environ["DATABASE_URL"] == active_database_url
+    with engine.connect() as conn:
+        preserved = conn.execute(
+            text("SELECT email FROM users WHERE id = :id"),
+            {"id": sentinel_id},
+        ).scalar()
+        assert preserved == "sentinel@entas.local"
+

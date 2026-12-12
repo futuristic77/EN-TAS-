@@ -14,9 +14,13 @@ config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-env_db_url = os.getenv("DATABASE_URL")
-if env_db_url:
-    config.set_main_option("sqlalchemy.url", env_db_url)
+explicit_url = config.attributes.get("explicit_sqlalchemy_url")
+if isinstance(explicit_url, str) and explicit_url.strip():
+    config.set_main_option("sqlalchemy.url", explicit_url.strip().replace("%", "%%"))
+else:
+    env_db_url = os.getenv("DATABASE_URL")
+    if env_db_url:
+        config.set_main_option("sqlalchemy.url", env_db_url.replace("%", "%%"))
 
 target_metadata = Base.metadata
 
