@@ -237,3 +237,85 @@ export interface DashboardSnapshot {
     earningsDisclaimer: string;
   };
 }
+
+// --- Foundation 02 Contracts: Isolation, Ed25519 Trust Registry & Benchmarks ---
+
+export type SandboxBackendId =
+  | 'docker_rootless'
+  | 'gvisor_runsc'
+  | 'bubblewrap'
+  | 'firecracker'
+  | 'windows_hyperv_docker'
+  | 'windows_job_sandbox'
+  | 'unsupported_os';
+
+export interface SandboxBackendCapability {
+  backend_id: SandboxBackendId;
+  display_name: string;
+  target_os: string;
+  supported_on_current_os: boolean;
+  available_locally: boolean;
+  isolation_strength: string;
+  enforces_no_network: boolean;
+  enforces_no_host_mounts: boolean;
+  enforces_resource_limits: boolean;
+  reason: string;
+}
+
+export interface SandboxCapabilityReport {
+  osFamily: 'linux' | 'windows' | 'macos' | 'other';
+  architecture: string;
+  hostFallbackAllowed: false;
+  recommendedBackend: SandboxBackendId | null;
+  isolationAvailable: boolean;
+  backends: SandboxBackendCapability[];
+}
+
+export type TrustKeyStatus = 'active' | 'grace_rotated' | 'revoked';
+
+export interface TrustPublicKeyRecord {
+  key_id: string;
+  algorithm: 'Ed25519';
+  public_key_b64: string;
+  status: TrustKeyStatus;
+  activated_at: string;
+  expires_at: string | null;
+  revoked_at: string | null;
+  revocation_reason: string | null;
+}
+
+export interface SignedDemoEnvelope {
+  protocol_version: 'entas-ed25519-v1';
+  algorithm: 'Ed25519';
+  task_id: string;
+  task_type: 'sandbox_demo_probe' | 'hardware_verification_demo';
+  key_id: string;
+  issued_at: string;
+  expires_at: string;
+  nonce: string;
+  payload_sha256: string;
+  payload: Record<string, unknown>;
+  execution_requires_sandbox: true;
+  dispatch_enabled: false;
+  signature_b64: string;
+}
+
+export type BenchmarkLevel = 'light_diagnostic' | 'deep_benchmark';
+
+export interface DeviceBenchmarkRecord {
+  id: string;
+  device_id: string;
+  benchmark_level: BenchmarkLevel;
+  explicit_consent_granted: boolean;
+  sandbox_backend: string | null;
+  sandbox_available: boolean;
+  sandbox_isolated_verified: boolean;
+  cpu_single_thread_ops_per_sec: number | null;
+  cpu_multi_thread_ops_per_sec: number | null;
+  memory_bandwidth_mb_s: number | null;
+  ram_available_mb: number | null;
+  max_cpu_percent_used: number;
+  max_ram_percent_used: number;
+  duration_ms: number;
+  recorded_at: string;
+}

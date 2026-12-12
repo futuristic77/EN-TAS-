@@ -24,6 +24,8 @@ class ConfigManager:
         default_dir = Path(os.getenv("ENTAS_AGENT_CONFIG_DIR", "~/.entas")).expanduser()
         self.config_dir = config_dir or default_dir
         self.config_file = self.config_dir / "agent_config.json"
+        self.trust_store_file = self.config_dir / "trust_store.json"
+        self.replay_cache_file = self.config_dir / "replay_cache.json"
 
     def load(self) -> AgentConfig:
         if not self.config_file.exists():

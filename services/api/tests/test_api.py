@@ -9,20 +9,31 @@ from pathlib import Path
 os.environ.setdefault("DATABASE_URL", "sqlite+pysqlite:///./test_api.db")
 
 API_ROOT = Path(__file__).resolve().parents[1]
-if str(API_ROOT) not in sys.path:
-    sys.path.insert(0, str(API_ROOT))
+REPO_ROOT = Path(__file__).resolve().parents[3]
+for _p in (str(API_ROOT), str(REPO_ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import pytest
+from alembic import command
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
+from agents.shared.task_envelope import ReplayGuard, TrustKeyStore, verify_task_envelope
 from app.core.config import _load_bootstrap_token, _load_cors_origins, _load_secret_key
 from app.core.database import Base, SessionLocal, engine
 from app.core.security import create_access_token, hash_password, verify_access_token, verify_password
-from app.core.startup import REQUIRED_TABLES, run_migrations, verify_database_ready
+from app.core.startup import (
+    FOUNDATION_01_TABLES,
+    REQUIRED_TABLES,
+    _build_alembic_config,
+    run_migrations,
+    verify_database_ready,
+)
 from app.main import app
-from app.models.entities import AgentSession, BootstrapLock, User, WalletLedger
+from app.models.entities import AgentSession, BootstrapLock, DeviceBenchmark, SignedTaskEnvelopeRecord, SigningKey, User, WalletLedger
+from app.services import signing_service
 
 TEST_BOOTSTRAP_TOKEN = "entas-ci-bootstrap-token-0123456789abcdef"
 
@@ -30,9 +41,11 @@ TEST_BOOTSTRAP_TOKEN = "entas-ci-bootstrap-token-0123456789abcdef"
 @pytest.fixture(autouse=True)
 def reset_database(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("ENTAS_BOOTSTRAP_TOKEN", TEST_BOOTSTRAP_TOKEN)
+    signing_service._SERVER_PRIVATE_SEEDS.clear()
     Base.metadata.drop_all(bind=engine)
     Base.metadata.create_all(bind=engine)
     yield
+    signing_service._SERVER_PRIVATE_SEEDS.clear()
     Base.metadata.drop_all(bind=engine)
 
 
@@ -599,11 +612,40 @@ def test_alembic_migrations_and_baseline_stamping(
         assert "alembic_version" in sqlite_tables
         with fresh_engine.connect() as conn:
             rev = conn.execute(text("SELECT version_num FROM alembic_version LIMIT 1")).scalar()
-            assert rev == "0001_initial_schema"
+            assert rev == "0002_foundation_02_security"
     finally:
         fresh_engine.dispose()
 
-    # Pre-existing schema without alembic_version should stamp cleanly and preserve data
+    # Upgrading from a Foundation 01 database (0001_initial_schema) must preserve rows and add F02 tables
+    f01_url = f"sqlite+pysqlite:///{tmp_path / 'f01_upgrade.db'}"
+    cfg_f01 = _build_alembic_config(f01_url)
+    command.upgrade(cfg_f01, "0001_initial_schema")
+    f01_engine = create_engine(f01_url, future=True)
+    try:
+        assert FOUNDATION_01_TABLES.issubset(set(inspect(f01_engine).get_table_names()))
+        with f01_engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO users (id, email, display_name, password_hash, role, is_active, created_at, updated_at) "
+                    "VALUES ('u-f01', 'f01@entas.local', 'F01 User', 'pbkdf2_sha256$1$s$h', 'contributor', 1, '2026-12-11T00:00:00Z', '2026-12-11T00:00:00Z')"
+                )
+            )
+    finally:
+        f01_engine.dispose()
+
+    run_migrations(f01_url)
+    verify_database_ready(f01_url)
+    f02_engine = create_engine(f01_url, future=True)
+    try:
+        with f02_engine.connect() as conn:
+            email = conn.execute(text("SELECT email FROM users WHERE id = 'u-f01'")).scalar()
+            rev = conn.execute(text("SELECT version_num FROM alembic_version LIMIT 1")).scalar()
+            assert email == "f01@entas.local"
+            assert rev == "0002_foundation_02_security"
+    finally:
+        f02_engine.dispose()
+
+    # Pre-existing full schema without alembic_version should stamp cleanly and preserve data
     pre_url = f"sqlite+pysqlite:///{tmp_path / 'preexisting.db'}"
     pre_engine = create_engine(pre_url, future=True)
     try:
@@ -627,7 +669,7 @@ def test_alembic_migrations_and_baseline_stamping(
             email = conn.execute(text("SELECT email FROM users WHERE id = 'u-pre'")).scalar()
             rev = conn.execute(text("SELECT version_num FROM alembic_version LIMIT 1")).scalar()
             assert email == "pre@entas.local"
-            assert rev == "0001_initial_schema"
+            assert rev == "0002_foundation_02_security"
     finally:
         check_engine.dispose()
 
@@ -665,7 +707,7 @@ def test_run_migrations_sqlite_does_not_alter_active_database_url() -> None:
             with isolated_engine.connect() as conn:
                 rev = conn.execute(text("SELECT version_num FROM alembic_version LIMIT 1")).scalar()
                 isolated_users = conn.execute(text("SELECT COUNT(*) FROM users")).scalar()
-                assert rev == "0001_initial_schema"
+                assert rev == "0002_foundation_02_security"
                 assert isolated_users == 0
         finally:
             isolated_engine.dispose()
@@ -677,4 +719,245 @@ def test_run_migrations_sqlite_does_not_alter_active_database_url() -> None:
             {"id": sentinel_id},
         ).scalar()
         assert preserved == "sentinel@entas.local"
+
+
+def test_foundation_02_ed25519_trust_keys_rotation_revocation_and_agent_verification(tmp_path: Path) -> None:
+    client = TestClient(app)
+    assert client.get("/api/v1/security/trust-keys").status_code == 401
+    assert client.get("/api/v1/agents/trust-keys", params={"device_id": "unknown"}).status_code == 401
+
+    admin_token = _bootstrap_admin(client, email="f02-admin@entas.local")
+    contrib_token = client.post(
+        "/api/v1/auth/register",
+        json={
+            "email": "f02-contrib@entas.local",
+            "display_name": "Contrib F02",
+            "password": "ContribPassword!2026",
+            "role": "contributor",
+        },
+    ).json()["access_token"]
+
+    # Contributor cannot rotate keys, revoke keys, or sign demo envelopes
+    contrib_headers = {"Authorization": f"Bearer {contrib_token}"}
+    assert client.post("/api/v1/security/trust-keys/rotate", headers=contrib_headers, json={}).status_code == 403
+    assert client.post("/api/v1/security/trust-keys/any/revoke", headers=contrib_headers, json={}).status_code == 403
+    assert client.post("/api/v1/security/demo-envelopes", headers=contrib_headers, json={}).status_code == 403
+
+    # Register an agent device to fetch /agents/trust-keys with Bearer token
+    reg = client.post(
+        "/api/v1/devices/register",
+        json={
+            "device_fingerprint": "fp-f02-crypto-agent-01",
+            "hostname": "f02-agent-node",
+            "os_family": "linux",
+            "os_version": "Ubuntu 24.04",
+            "explicit_consent_granted": True,
+            "hardware": {
+                "cpu_model": "AMD Ryzen 7",
+                "cpu_architecture": "x86_64",
+                "cpu_threads_logical": 16,
+                "ram_total_mb": 32768,
+                "gpus": [],
+            },
+        },
+    ).json()
+    device_id = reg["device_id"]
+    agent_token = reg["agent_token"]
+
+    admin_headers = {"Authorization": f"Bearer {admin_token}"}
+    trust_res = client.get(
+        "/api/v1/agents/trust-keys",
+        params={"device_id": device_id},
+        headers={"Authorization": f"Bearer {agent_token}"},
+    )
+    assert trust_res.status_code == 200
+    trust_data = trust_res.json()
+    assert trust_data["algorithm"] == "Ed25519"
+    assert trust_data["dispatch_enabled"] is False
+    assert len(trust_data["keys"]) >= 1
+    for key_entry in trust_data["keys"]:
+        assert "private" not in " ".join(key_entry.keys()).lower()
+        assert "seed" not in " ".join(key_entry.keys()).lower()
+
+    # Sign harmless demo envelope on server
+    signed_res = client.post(
+        "/api/v1/security/demo-envelopes",
+        headers=admin_headers,
+        json={
+            "task_type": "sandbox_demo_probe",
+            "ttl_seconds": 300,
+            "payload": {"probe": "ci-ed25519-check"},
+        },
+    )
+    assert signed_res.status_code == 201
+    signed_body = signed_res.json()
+    assert signed_body["dispatch_enabled"] is False
+    envelope = signed_body["envelope"]
+    assert envelope["execution_requires_sandbox"] is True
+    assert envelope["dispatch_enabled"] is False
+
+    # Verify on the agent side using shared TrustKeyStore + ReplayGuard
+    store = TrustKeyStore()
+    store.sync_from_api_payload(trust_data["keys"])
+    replay = ReplayGuard(tmp_path / "replay_cache.json")
+    verified = verify_task_envelope(envelope, trust_store=store, replay_guard=replay)
+    assert verified.task_id == envelope["task_id"]
+
+    # Replay must be rejected
+    with pytest.raises(Exception, match="replay rejected"):
+        verify_task_envelope(envelope, trust_store=store, replay_guard=replay)
+
+    # Tampered payload must be rejected
+    tampered = dict(envelope)
+    tampered["payload"] = {"probe": "tampered"}
+    with pytest.raises(Exception):
+        verify_task_envelope(tampered, trust_store=store, replay_guard=ReplayGuard(tmp_path / "r2.json"))
+
+    # Rotate key with grace_rotated -> old envelope still verifies with fresh replay guard
+    rot = client.post(
+        "/api/v1/security/trust-keys/rotate",
+        headers=admin_headers,
+        json={"retire_previous_as": "grace_rotated"},
+    )
+    assert rot.status_code == 200
+    rotated_key_id = rot.json()["rotated_key"]["key_id"]
+    assert rotated_key_id != envelope["key_id"]
+
+    # Revoke original key -> syncing trust store immediately rejects envelopes signed by that key
+    rev = client.post(
+        f"/api/v1/security/trust-keys/{envelope['key_id']}/revoke",
+        headers=admin_headers,
+        json={"reason": "CI rotation verification"},
+    )
+    assert rev.status_code == 200
+    updated_store = TrustKeyStore()
+    updated_store.sync_from_api_payload(rev.json()["keys"])
+    with pytest.raises(Exception, match="revoked"):
+        verify_task_envelope(envelope, trust_store=updated_store, replay_guard=ReplayGuard(tmp_path / "r3.json"))
+
+    # Verify DB CHECK constraint forbids non-demo envelopes
+    with SessionLocal() as db:
+        db.add(
+            SignedTaskEnvelopeRecord(
+                task_id="bad-non-demo-task",
+                task_type="sandbox_demo_probe",
+                protocol_version="entas-ed25519-v1",
+                key_id=rotated_key_id,
+                nonce="non-demo-nonce-1",
+                payload_sha256="0" * 64,
+                envelope_json={},
+                issued_at=datetime.now(timezone.utc),
+                expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+                is_harmless_demo=False,
+            )
+        )
+        with pytest.raises(IntegrityError):
+            db.commit()
+        db.rollback()
+
+
+def test_foundation_02_benchmarks_consent_cap_and_settings_safety() -> None:
+    client = TestClient(app)
+    admin_token = _bootstrap_admin(client, email="bench-admin@entas.local")
+    reg = client.post(
+        "/api/v1/devices/register",
+        json={
+            "device_fingerprint": "fp-f02-bench-agent-01",
+            "hostname": "bench-node-01",
+            "os_family": "windows",
+            "os_version": "Windows 11",
+            "explicit_consent_granted": True,
+            "hardware": {
+                "cpu_model": "Intel Core i5",
+                "cpu_architecture": "AMD64",
+                "cpu_threads_logical": 8,
+                "ram_total_mb": 16384,
+                "gpus": [],
+            },
+        },
+    ).json()
+    device_id = reg["device_id"]
+    agent_headers = {"Authorization": f"Bearer {reg['agent_token']}"}
+
+    # Deep benchmark without explicit consent -> 403
+    no_consent = client.post(
+        "/api/v1/agents/benchmarks",
+        headers=agent_headers,
+        json={
+            "device_id": device_id,
+            "benchmark_level": "deep_benchmark",
+            "explicit_consent_granted": False,
+            "max_cpu_percent_used": 50,
+            "max_ram_percent_used": 50,
+        },
+    )
+    assert no_consent.status_code == 403
+
+    # Resource ceiling > 90% -> 422
+    over_cap = client.post(
+        "/api/v1/agents/benchmarks",
+        headers=agent_headers,
+        json={
+            "device_id": device_id,
+            "benchmark_level": "deep_benchmark",
+            "explicit_consent_granted": True,
+            "max_cpu_percent_used": 95,
+            "max_ram_percent_used": 50,
+        },
+    )
+    assert over_cap.status_code == 422
+
+    # Valid light diagnostic and deep benchmark reports
+    light = client.post(
+        "/api/v1/agents/benchmarks",
+        headers=agent_headers,
+        json={
+            "device_id": device_id,
+            "benchmark_level": "light_diagnostic",
+            "explicit_consent_granted": False,
+            "sandbox_backend": None,
+            "sandbox_available": False,
+            "sandbox_isolated_verified": False,
+            "ram_available_mb": 9000,
+            "max_cpu_percent_used": 0,
+            "max_ram_percent_used": 0,
+            "duration_ms": 4,
+            "report_json": {"level": "light_diagnostic"},
+        },
+    )
+    assert light.status_code == 201
+
+    deep = client.post(
+        "/api/v1/agents/benchmarks",
+        headers=agent_headers,
+        json={
+            "device_id": device_id,
+            "benchmark_level": "deep_benchmark",
+            "explicit_consent_granted": True,
+            "sandbox_backend": "docker_rootless",
+            "sandbox_available": True,
+            "sandbox_isolated_verified": True,
+            "cpu_single_thread_ops_per_sec": 120000.5,
+            "cpu_multi_thread_ops_per_sec": 450000.25,
+            "memory_bandwidth_mb_s": 8192.0,
+            "ram_available_mb": 8800,
+            "max_cpu_percent_used": 75,
+            "max_ram_percent_used": 60,
+            "duration_ms": 620,
+            "report_json": {"level": "deep_benchmark"},
+        },
+    )
+    assert deep.status_code == 201
+
+    listed = client.get("/api/v1/benchmarks", headers={"Authorization": f"Bearer {admin_token}"})
+    assert listed.status_code == 200
+    items = listed.json()["items"]
+    assert len(items) == 2
+    assert {item["benchmark_level"] for item in items} == {"light_diagnostic", "deep_benchmark"}
+
+    settings_res = client.get("/api/v1/settings", headers={"Authorization": f"Bearer {admin_token}"})
+    assert settings_res.status_code == 200
+    assert settings_res.json()["allow_task_dispatch"] is False
+    assert settings_res.json()["allow_payouts"] is False
+
 

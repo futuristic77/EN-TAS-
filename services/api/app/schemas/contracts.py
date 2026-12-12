@@ -148,3 +148,38 @@ class OverviewResponse(BaseModel):
     network_state: Literal["foundation_standby", "degraded", "local_only"]
     demo_mode_active: bool
     foundation_phase: str = "Foundation 01"
+
+
+# --- Foundation 02 Security, Sandbox & Benchmark Contracts ---
+
+
+class TrustKeyRotateRequest(BaseModel):
+    retire_previous_as: Literal["grace_rotated", "revoked"] = "grace_rotated"
+
+
+class TrustKeyRevokeRequest(BaseModel):
+    reason: str = Field(default="Revoked by administrator", min_length=3, max_length=255)
+
+
+class DemoEnvelopeSignRequest(BaseModel):
+    task_type: Literal["sandbox_demo_probe", "hardware_verification_demo"] = "sandbox_demo_probe"
+    ttl_seconds: int = Field(default=300, ge=10, le=3600)
+    payload: dict[str, object] = Field(default_factory=lambda: {"probe": "foundation_02_harmless_demo"})
+
+
+class AgentBenchmarkSubmitRequest(BaseModel):
+    device_id: str
+    benchmark_level: Literal["light_diagnostic", "deep_benchmark"]
+    explicit_consent_granted: bool
+    sandbox_backend: str | None = Field(default=None, max_length=64)
+    sandbox_available: bool = False
+    sandbox_isolated_verified: bool = False
+    cpu_single_thread_ops_per_sec: float | None = Field(default=None, ge=0)
+    cpu_multi_thread_ops_per_sec: float | None = Field(default=None, ge=0)
+    memory_bandwidth_mb_s: float | None = Field(default=None, ge=0)
+    ram_available_mb: int | None = Field(default=None, ge=0)
+    max_cpu_percent_used: int = Field(default=50, ge=0, le=90)
+    max_ram_percent_used: int = Field(default=50, ge=0, le=90)
+    duration_ms: int = Field(default=0, ge=0)
+    report_json: dict[str, object] = Field(default_factory=dict)
+

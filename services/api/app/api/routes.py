@@ -12,20 +12,24 @@ from app.models.entities import Device, User
 from app.schemas.contracts import (
     AdminBootstrapRequest,
     AdminCreateUserRequest,
+    AgentBenchmarkSubmitRequest,
     AgentHeartbeatRequest,
     AgentHeartbeatResponse,
     AuthTokenResponse,
     BootstrapStatusResponse,
+    DemoEnvelopeSignRequest,
     DeviceRegisterRequest,
     DeviceRegisterResponse,
     DeviceSummary,
     NetworkSettingsUpdateRequest,
     OverviewResponse,
+    TrustKeyRevokeRequest,
+    TrustKeyRotateRequest,
     UserLoginRequest,
     UserProfileResponse,
     UserRegisterRequest,
 )
-from app.services import network_service
+from app.services import network_service, signing_service
 
 router = APIRouter()
 
@@ -411,3 +415,134 @@ def update_network_settings(
 ) -> dict[str, object]:
     network_service.update_settings(db, payload, actor_label=operator.email)
     return network_service.build_dashboard_snapshot(db, viewer_role=operator.role)
+
+
+# --- Foundation 02: Ed25519 Trust Store, Demo Envelope Signing & Benchmarks ---
+
+
+@router.get("/security/trust-keys", tags=["Security"])
+def get_security_trust_keys(
+    _current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    return {
+        "algorithm": "Ed25519",
+        "dispatch_enabled": False,
+        "keys": signing_service.list_trust_keys(db),
+    }
+
+
+@router.get("/agents/trust-keys", tags=["Agents", "Security"])
+def get_agent_trust_keys(
+    device_id: str,
+    authorization: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    token = _extract_bearer_token(authorization)
+    if network_service.authenticate_agent_token(db, token, device_id) is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid, expired, or revoked agent session token.",
+        )
+    return {
+        "algorithm": "Ed25519",
+        "dispatch_enabled": False,
+        "keys": signing_service.list_trust_keys(db),
+    }
+
+
+@router.post("/security/trust-keys/rotate", tags=["Security"])
+def rotate_trust_key(
+    payload: TrustKeyRotateRequest,
+    admin_user: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    rotated = signing_service.rotate_signing_key(
+        db,
+        actor_label=admin_user.email,
+        retire_previous_as=payload.retire_previous_as,
+    )
+    return {"rotated_key": rotated, "keys": signing_service.list_trust_keys(db)}
+
+
+@router.post("/security/trust-keys/{key_id}/revoke", tags=["Security"])
+def revoke_trust_key(
+    key_id: str,
+    payload: TrustKeyRevokeRequest,
+    admin_user: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    try:
+        revoked = signing_service.revoke_signing_key(
+            db,
+            key_id=key_id,
+            reason=payload.reason,
+            actor_label=admin_user.email,
+        )
+        return {"revoked_key": revoked, "keys": signing_service.list_trust_keys(db)}
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+
+@router.post("/security/demo-envelopes", status_code=status.HTTP_201_CREATED, tags=["Security", "Tasks"])
+def sign_demo_task_envelope(
+    payload: DemoEnvelopeSignRequest,
+    operator: User = Depends(require_operator_or_admin),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    try:
+        envelope = signing_service.create_signed_demo_envelope(
+            db,
+            task_type=payload.task_type,
+            payload=dict(payload.payload),
+            ttl_seconds=payload.ttl_seconds,
+            actor_label=operator.email,
+        )
+        return {"dispatch_enabled": False, "envelope": envelope}
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.post("/agents/benchmarks", status_code=status.HTTP_201_CREATED, tags=["Agents", "Hardware"])
+def submit_agent_benchmark(
+    payload: AgentBenchmarkSubmitRequest,
+    authorization: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    token = _extract_bearer_token(authorization)
+    try:
+        return network_service.record_device_benchmark(
+            db,
+            device_id=payload.device_id,
+            benchmark_level=payload.benchmark_level,
+            explicit_consent_granted=payload.explicit_consent_granted,
+            sandbox_backend=payload.sandbox_backend,
+            sandbox_available=payload.sandbox_available,
+            sandbox_isolated_verified=payload.sandbox_isolated_verified,
+            cpu_single_thread_ops_per_sec=payload.cpu_single_thread_ops_per_sec,
+            cpu_multi_thread_ops_per_sec=payload.cpu_multi_thread_ops_per_sec,
+            memory_bandwidth_mb_s=payload.memory_bandwidth_mb_s,
+            ram_available_mb=payload.ram_available_mb,
+            max_cpu_percent_used=payload.max_cpu_percent_used,
+            max_ram_percent_used=payload.max_ram_percent_used,
+            duration_ms=payload.duration_ms,
+            report_json=dict(payload.report_json),
+            bearer_token=token,
+        )
+    except PermissionError as exc:
+        code = (
+            status.HTTP_403_FORBIDDEN
+            if "consent" in str(exc).lower()
+            else status.HTTP_401_UNAUTHORIZED
+        )
+        raise HTTPException(status_code=code, detail=str(exc)) from exc
+
+
+@router.get("/benchmarks", tags=["Hardware"])
+def get_benchmarks(
+    limit: int = 50,
+    _current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    safe_limit = max(1, min(limit, 200))
+    return {"items": network_service.list_device_benchmarks(db, limit=safe_limit)}

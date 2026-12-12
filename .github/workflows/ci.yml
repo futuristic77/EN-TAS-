@@ -96,10 +96,13 @@ jobs:
               "audit_logs",
               "bootstrap_locks",
               "contributions",
+              "device_benchmarks",
               "devices",
               "hardware_inventory",
               "network_settings",
               "resource_metrics",
+              "signed_task_envelopes",
+              "signing_keys",
               "tasks",
               "users",
               "wallet_ledger",
@@ -112,6 +115,8 @@ jobs:
               assert "ck_wallet_ledger_no_real_payouts_f01" in checks
               assert "ck_users_role" in checks
               assert "ck_devices_status" in checks
+              assert "ck_signed_envelopes_demo_only_f02" in checks
+              assert "ck_device_benchmarks_cpu_cap" in checks
           print("PostgreSQL 16 tables & CHECK constraints verified:", tables)
           EOF
 
@@ -298,8 +303,11 @@ jobs:
       - name: Run Desktop Agent unit tests (stdlib unittest)
         run: python -m unittest discover -s agents/desktop/tests -p "test_*.py" -v
 
-      - name: Run Desktop Agent local diagnostic smoke check
-        run: python agents/desktop/src/main.py --diagnostic --json
+      - name: Run Desktop Agent local diagnostic, sandbox check & light benchmark smoke check
+        run: |
+          python agents/desktop/src/main.py --diagnostic --json
+          python agents/desktop/src/main.py --sandbox-check
+          python agents/desktop/src/main.py --benchmark-light
 
       - name: Run Linux install & uninstall check
         if: runner.os == 'Linux'

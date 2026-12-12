@@ -1,7 +1,7 @@
-# Base de données — EN-TAS (Foundation 01)
+# Base de données — EN-TAS (Foundation 01 & Foundation 02)
 
 Moteur cible : **PostgreSQL 16**  
-ORM & Migrations : **SQLAlchemy 2.0 + Alembic** (`services/api/migrations/versions/0001_initial_schema.py`)  
+ORM & Migrations : **SQLAlchemy 2.0 + Alembic** (`0001_initial_schema` -> `0002_foundation_02_security`)  
 Schéma SQL de référence : `infrastructure/database/schema.sql`
 
 > Tous les identifiants primaires et clés étrangères utilisent `VARCHAR(36)` (chaînes UUID v4) afin de garantir une parité stricte entre `schema.sql`, SQLAlchemy et SQLite en test.
@@ -19,6 +19,9 @@ Schéma SQL de référence : `infrastructure/database/schema.sql`
 9. **`audit_logs`** : journal horodaté des événements système, utilisateur et agent.
 10. **`network_settings`** : paramètres réseau persistants (intervalles de heartbeat, délais d'inactivité, consentement explicite, plafonds CPU/RAM/GPU par défaut).
 11. **`bootstrap_locks`** : verrou atomique à ligne unique (`id = 'primary_admin'`) empêchant toute course critique lors de la création du premier administrateur.
+12. **`signing_keys`** *(Foundation 02)* : registre public des clés Ed25519 (`key_id`, `public_key_b64`, `status` dans `active`/`grace_rotated`/`revoked`, `revoked_at`). Aucune clé privée n'y est stockée.
+13. **`signed_task_envelopes`** *(Foundation 02)* : historique des enveloppes signées de démonstration inoffensives (`task_id`, `nonce`, `payload_sha256`, `CHECK (is_harmless_demo = TRUE)`).
+14. **`device_benchmarks`** *(Foundation 02)* : rapports Niveau A (`light_diagnostic`) et Niveau B (`deep_benchmark`) liés à `devices`, avec contraintes `CHECK (max_cpu_percent_used BETWEEN 0 AND 90)` et `CHECK (max_ram_percent_used BETWEEN 0 AND 90)`.
 
 ## Exécuter les migrations
 

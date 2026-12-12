@@ -1089,3 +1089,104 @@ def list_audit_logs(db: Session, limit: int = 50) -> list[dict[str, Any]]:
         }
         for log in rows
     ]
+
+
+def record_device_benchmark(
+    db: Session,
+    *,
+    device_id: str,
+    benchmark_level: str,
+    explicit_consent_granted: bool,
+    sandbox_backend: str | None,
+    sandbox_available: bool,
+    sandbox_isolated_verified: bool,
+    cpu_single_thread_ops_per_sec: float | None,
+    cpu_multi_thread_ops_per_sec: float | None,
+    memory_bandwidth_mb_s: float | None,
+    ram_available_mb: int | None,
+    max_cpu_percent_used: int,
+    max_ram_percent_used: int,
+    duration_ms: int,
+    report_json: dict[str, Any],
+    bearer_token: str,
+) -> dict[str, Any]:
+    session = authenticate_agent_token(db, bearer_token, device_id)
+    if session is None:
+        raise PermissionError("Invalid, expired, or revoked agent session token.")
+    device = db.get(Device, device_id)
+    if device is None or device.status == "revoked":
+        raise PermissionError("Device is unknown or revoked.")
+    if benchmark_level == "deep_benchmark" and not explicit_consent_granted:
+        raise PermissionError("Explicit contributor consent is required for deep benchmarks.")
+
+    from app.models.entities import DeviceBenchmark
+
+    row = DeviceBenchmark(
+        device_id=device.id,
+        benchmark_level=benchmark_level,
+        explicit_consent_granted=explicit_consent_granted,
+        sandbox_backend=sandbox_backend,
+        sandbox_available=sandbox_available,
+        sandbox_isolated_verified=sandbox_isolated_verified,
+        cpu_single_thread_ops_per_sec=cpu_single_thread_ops_per_sec,
+        cpu_multi_thread_ops_per_sec=cpu_multi_thread_ops_per_sec,
+        memory_bandwidth_mb_s=memory_bandwidth_mb_s,
+        ram_available_mb=ram_available_mb,
+        max_cpu_percent_used=max_cpu_percent_used,
+        max_ram_percent_used=max_ram_percent_used,
+        duration_ms=duration_ms,
+        report_json=report_json,
+    )
+    db.add(row)
+    record_audit_log(
+        db,
+        actor_type="agent",
+        actor_label=device.display_name,
+        action="agent.benchmark_recorded",
+        target_resource=f"device:{device.id}",
+        severity="info",
+        detail=f"Recorded {benchmark_level} report (sandbox={sandbox_backend or 'unavailable'}, verified={sandbox_isolated_verified}).",
+    )
+    db.commit()
+    db.refresh(row)
+    return {
+        "id": row.id,
+        "device_id": row.device_id,
+        "benchmark_level": row.benchmark_level,
+        "sandbox_backend": row.sandbox_backend,
+        "sandbox_available": row.sandbox_available,
+        "sandbox_isolated_verified": row.sandbox_isolated_verified,
+        "recorded_at": row.recorded_at.isoformat(),
+    }
+
+
+def list_device_benchmarks(db: Session, limit: int = 50) -> list[dict[str, Any]]:
+    from app.models.entities import DeviceBenchmark
+
+    rows = db.scalars(select(DeviceBenchmark).order_by(DeviceBenchmark.recorded_at.desc()).limit(limit)).all()
+    return [
+        {
+            "id": r.id,
+            "device_id": r.device_id,
+            "benchmark_level": r.benchmark_level,
+            "explicit_consent_granted": r.explicit_consent_granted,
+            "sandbox_backend": r.sandbox_backend,
+            "sandbox_available": r.sandbox_available,
+            "sandbox_isolated_verified": r.sandbox_isolated_verified,
+            "cpu_single_thread_ops_per_sec": float(r.cpu_single_thread_ops_per_sec)
+            if r.cpu_single_thread_ops_per_sec is not None
+            else None,
+            "cpu_multi_thread_ops_per_sec": float(r.cpu_multi_thread_ops_per_sec)
+            if r.cpu_multi_thread_ops_per_sec is not None
+            else None,
+            "memory_bandwidth_mb_s": float(r.memory_bandwidth_mb_s)
+            if r.memory_bandwidth_mb_s is not None
+            else None,
+            "ram_available_mb": r.ram_available_mb,
+            "max_cpu_percent_used": r.max_cpu_percent_used,
+            "max_ram_percent_used": r.max_ram_percent_used,
+            "duration_ms": r.duration_ms,
+            "recorded_at": r.recorded_at.isoformat(),
+        }
+        for r in rows
+    ]

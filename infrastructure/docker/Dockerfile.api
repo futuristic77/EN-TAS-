@@ -6,6 +6,7 @@ COPY services/api/requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY services/api ./services/api
+COPY agents/shared ./agents/shared
 
 WORKDIR /app/services/api
 RUN chmod +x ./docker-entrypoint.sh

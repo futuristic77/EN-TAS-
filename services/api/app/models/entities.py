@@ -282,3 +282,93 @@ class BootstrapLock(Base):
     )
     bootstrapped_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
+
+class SigningKey(Base):
+    """Public Ed25519 trust registry (private keys are NEVER stored in this table)."""
+
+    __tablename__ = "signing_keys"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    key_id: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    algorithm: Mapped[str] = mapped_column(String(24), nullable=False, default="Ed25519")
+    public_key_b64: Mapped[str] = mapped_column(String(128), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="active")
+    activated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revocation_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_by: Mapped[str] = mapped_column(String(128), nullable=False, default="system")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+    __table_args__ = (
+        CheckConstraint("algorithm = 'Ed25519'", name="ck_signing_keys_algorithm"),
+        CheckConstraint("status IN ('active', 'grace_rotated', 'revoked')", name="ck_signing_keys_status"),
+        Index("ix_signing_keys_status", "status"),
+    )
+
+
+class SignedTaskEnvelopeRecord(Base):
+    """Audited Foundation 02 harmless demo envelopes signed with Ed25519."""
+
+    __tablename__ = "signed_task_envelopes"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    task_id: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    task_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    protocol_version: Mapped[str] = mapped_column(String(32), nullable=False, default="entas-ed25519-v1")
+    key_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("signing_keys.key_id", ondelete="RESTRICT"), nullable=False
+    )
+    nonce: Mapped[str] = mapped_column(String(96), unique=True, nullable=False)
+    payload_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    envelope_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    issued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    is_harmless_demo: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+    __table_args__ = (
+        CheckConstraint(
+            "task_type IN ('sandbox_demo_probe', 'hardware_verification_demo')",
+            name="ck_signed_envelopes_task_type_f02",
+        ),
+        CheckConstraint("is_harmless_demo = TRUE", name="ck_signed_envelopes_demo_only_f02"),
+        Index("ix_signed_task_envelopes_key_id", "key_id"),
+    )
+
+
+class DeviceBenchmark(Base):
+    """Non-intrusive Level A/B hardware benchmark and sandbox capability records."""
+
+    __tablename__ = "device_benchmarks"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    device_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("devices.id", ondelete="CASCADE"), nullable=False
+    )
+    benchmark_level: Mapped[str] = mapped_column(String(32), nullable=False)
+    explicit_consent_granted: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    sandbox_backend: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    sandbox_available: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    sandbox_isolated_verified: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    cpu_single_thread_ops_per_sec: Mapped[float | None] = mapped_column(Numeric(14, 2), nullable=True)
+    cpu_multi_thread_ops_per_sec: Mapped[float | None] = mapped_column(Numeric(14, 2), nullable=True)
+    memory_bandwidth_mb_s: Mapped[float | None] = mapped_column(Numeric(12, 2), nullable=True)
+    ram_available_mb: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    max_cpu_percent_used: Mapped[int] = mapped_column(Integer, nullable=False, default=50)
+    max_ram_percent_used: Mapped[int] = mapped_column(Integer, nullable=False, default=50)
+    duration_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    report_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+    __table_args__ = (
+        CheckConstraint(
+            "benchmark_level IN ('light_diagnostic', 'deep_benchmark')",
+            name="ck_device_benchmarks_level",
+        ),
+        CheckConstraint("max_cpu_percent_used BETWEEN 0 AND 90", name="ck_device_benchmarks_cpu_cap"),
+        CheckConstraint("max_ram_percent_used BETWEEN 0 AND 90", name="ck_device_benchmarks_ram_cap"),
+        CheckConstraint("duration_ms >= 0", name="ck_device_benchmarks_duration"),
+        Index("ix_device_benchmarks_device_recorded", "device_id", "recorded_at"),
+    )
+

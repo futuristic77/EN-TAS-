@@ -62,4 +62,24 @@ describe('EN-TAS Web Formatters, Navigation & Domain Contracts', () => {
     };
     expect(entry.isRealFinancialValue).toBe(false);
   });
+
+  it('keeps Foundation 02 signed demo envelopes and benchmarks strictly non-dispatching', () => {
+    const envelope: import('../../../packages/shared-types/src/index').SignedDemoEnvelope = {
+      protocol_version: 'entas-ed25519-v1',
+      algorithm: 'Ed25519',
+      task_id: 'f02-demo-1',
+      task_type: 'sandbox_demo_probe',
+      key_id: 'entas-k-0123456789abcdef',
+      issued_at: new Date().toISOString(),
+      expires_at: new Date(Date.now() + 60_000).toISOString(),
+      nonce: 'nonce-1234567890abcdef',
+      payload_sha256: '0'.repeat(64),
+      payload: { probe: 'harmless' },
+      execution_requires_sandbox: true,
+      dispatch_enabled: false,
+      signature_b64: 'sig',
+    };
+    expect(envelope.dispatch_enabled).toBe(false);
+    expect(envelope.execution_requires_sandbox).toBe(true);
+  });
 });

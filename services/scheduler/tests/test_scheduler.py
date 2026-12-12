@@ -133,6 +133,38 @@ class TestSchedulerEvaluator(unittest.TestCase):
         self.assertFalse(res_unsafe.dispatch_enabled)
         self.assertEqual(res_unsafe.reason, "invalid_resource_limits")
 
+    def test_foundation_02_sandbox_and_trust_readiness_gates(self) -> None:
+        now = datetime.now(timezone.utc)
+        no_sandbox = NodeSnapshot(
+            device_id="node-no-sbx",
+            status="online",
+            permission_mode="connected_idle",
+            last_heartbeat_at=now - timedelta(seconds=10),
+            allowed_cpu_percent=50,
+            allowed_ram_percent=50,
+            sandbox_available=False,
+            trust_store_synced=True,
+        )
+        res_sbx = evaluate_node_readiness(no_sandbox, now=now)
+        self.assertFalse(res_sbx.eligible_for_future_dispatch)
+        self.assertFalse(res_sbx.dispatch_enabled)
+        self.assertEqual(res_sbx.reason, "sandbox_runtime_unavailable")
+
+        unsynced = NodeSnapshot(
+            device_id="node-unsynced",
+            status="online",
+            permission_mode="connected_idle",
+            last_heartbeat_at=now - timedelta(seconds=10),
+            allowed_cpu_percent=50,
+            allowed_ram_percent=50,
+            sandbox_available=True,
+            trust_store_synced=False,
+        )
+        res_trust = evaluate_node_readiness(unsynced, now=now)
+        self.assertFalse(res_trust.eligible_for_future_dispatch)
+        self.assertFalse(res_trust.dispatch_enabled)
+        self.assertEqual(res_trust.reason, "trust_store_out_of_sync")
+
 
 if __name__ == "__main__":
     unittest.main()

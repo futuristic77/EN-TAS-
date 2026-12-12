@@ -13,7 +13,7 @@ from sqlalchemy.exc import SQLAlchemyError
 API_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_ALEMBIC_INI = API_ROOT / "alembic.ini"
 
-REQUIRED_TABLES = frozenset(
+FOUNDATION_01_TABLES = frozenset(
     {
         "users",
         "devices",
@@ -28,6 +28,16 @@ REQUIRED_TABLES = frozenset(
         "bootstrap_locks",
     }
 )
+
+FOUNDATION_02_TABLES = frozenset(
+    {
+        "signing_keys",
+        "signed_task_envelopes",
+        "device_benchmarks",
+    }
+)
+
+REQUIRED_TABLES = FOUNDATION_01_TABLES | FOUNDATION_02_TABLES
 
 
 def wait_for_database(
@@ -72,14 +82,14 @@ def run_migrations(database_url: str, alembic_ini_path: Path | None = None) -> N
     """
     Apply Alembic migrations up to head.
 
-    If a database was previously initialized from schema.sql without an
-    alembic_version table, verify all core tables exist and stamp the baseline
-    revision before upgrading so existing data is preserved.
+    If a database was previously initialized from schema.sql or metadata without an
+    alembic_version table, detect whether Foundation 01 or Foundation 02 tables already
+    exist and stamp the matching baseline before upgrading so existing data is preserved.
     """
     connect_args = {"check_same_thread": False} if database_url.startswith("sqlite") else {}
     probe_engine = create_engine(database_url, connect_args=connect_args, future=True)
     cfg = _build_alembic_config(database_url, alembic_ini_path)
-    needs_baseline_stamp = False
+    stamp_revision: str | None = None
 
     try:
         insp = inspect(probe_engine)
@@ -91,13 +101,16 @@ def run_migrations(database_url: str, alembic_ini_path: Path | None = None) -> N
                 rev = conn.execute(text("SELECT version_num FROM alembic_version LIMIT 1")).scalar()
                 has_alembic_revision = bool(rev)
 
-        if not has_alembic_revision and REQUIRED_TABLES.issubset(existing_tables):
-            needs_baseline_stamp = True
+        if not has_alembic_revision:
+            if REQUIRED_TABLES.issubset(existing_tables):
+                stamp_revision = "0002_foundation_02_security"
+            elif FOUNDATION_01_TABLES.issubset(existing_tables):
+                stamp_revision = "0001_initial_schema"
     finally:
         probe_engine.dispose()
 
-    if needs_baseline_stamp:
-        command.stamp(cfg, "0001_initial_schema")
+    if stamp_revision is not None:
+        command.stamp(cfg, stamp_revision)
 
     command.upgrade(cfg, "head")
 

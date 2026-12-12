@@ -165,3 +165,58 @@ CREATE TABLE IF NOT EXISTS bootstrap_locks (
     admin_user_id VARCHAR(36) NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
     bootstrapped_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE TABLE IF NOT EXISTS signing_keys (
+    id VARCHAR(36) PRIMARY KEY DEFAULT gen_random_uuid()::text,
+    key_id VARCHAR(64) NOT NULL UNIQUE,
+    algorithm VARCHAR(24) NOT NULL DEFAULT 'Ed25519' CHECK (algorithm = 'Ed25519'),
+    public_key_b64 VARCHAR(128) NOT NULL,
+    status VARCHAR(24) NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'grace_rotated', 'revoked')),
+    activated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    expires_at TIMESTAMPTZ,
+    revoked_at TIMESTAMPTZ,
+    revocation_reason TEXT,
+    created_by VARCHAR(128) NOT NULL DEFAULT 'system',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS ix_signing_keys_status ON signing_keys(status);
+
+CREATE TABLE IF NOT EXISTS signed_task_envelopes (
+    id VARCHAR(36) PRIMARY KEY DEFAULT gen_random_uuid()::text,
+    task_id VARCHAR(64) NOT NULL UNIQUE,
+    task_type VARCHAR(64) NOT NULL
+        CHECK (task_type IN ('sandbox_demo_probe', 'hardware_verification_demo')),
+    protocol_version VARCHAR(32) NOT NULL DEFAULT 'entas-ed25519-v1',
+    key_id VARCHAR(64) NOT NULL REFERENCES signing_keys(key_id) ON DELETE RESTRICT,
+    nonce VARCHAR(96) NOT NULL UNIQUE,
+    payload_sha256 VARCHAR(64) NOT NULL,
+    envelope_json JSONB NOT NULL,
+    issued_at TIMESTAMPTZ NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    is_harmless_demo BOOLEAN NOT NULL DEFAULT TRUE CHECK (is_harmless_demo = TRUE),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS ix_signed_task_envelopes_key_id ON signed_task_envelopes(key_id);
+
+CREATE TABLE IF NOT EXISTS device_benchmarks (
+    id VARCHAR(36) PRIMARY KEY DEFAULT gen_random_uuid()::text,
+    device_id VARCHAR(36) NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    benchmark_level VARCHAR(32) NOT NULL CHECK (benchmark_level IN ('light_diagnostic', 'deep_benchmark')),
+    explicit_consent_granted BOOLEAN NOT NULL DEFAULT FALSE,
+    sandbox_backend VARCHAR(64),
+    sandbox_available BOOLEAN NOT NULL DEFAULT FALSE,
+    sandbox_isolated_verified BOOLEAN NOT NULL DEFAULT FALSE,
+    cpu_single_thread_ops_per_sec NUMERIC(14, 2),
+    cpu_multi_thread_ops_per_sec NUMERIC(14, 2),
+    memory_bandwidth_mb_s NUMERIC(12, 2),
+    ram_available_mb INTEGER,
+    max_cpu_percent_used INTEGER NOT NULL DEFAULT 50 CHECK (max_cpu_percent_used BETWEEN 0 AND 90),
+    max_ram_percent_used INTEGER NOT NULL DEFAULT 50 CHECK (max_ram_percent_used BETWEEN 0 AND 90),
+    duration_ms INTEGER NOT NULL DEFAULT 0 CHECK (duration_ms >= 0),
+    report_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS ix_device_benchmarks_device_recorded ON device_benchmarks(device_id, recorded_at DESC);

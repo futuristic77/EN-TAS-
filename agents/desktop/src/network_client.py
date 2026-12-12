@@ -40,8 +40,25 @@ class AgentNetworkClient:
             detail = exc.read().decode("utf-8", errors="ignore")
             raise RuntimeError(f"HTTP {exc.code} from {path}: {detail}") from exc
 
+    def _get_json(self, path: str, token: str) -> dict[str, Any]:
+        headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
+        req = urllib.request.Request(url=f"{self.base_url}{path}", headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="ignore")
+            raise RuntimeError(f"HTTP {exc.code} from {path}: {detail}") from exc
+
     def register_device(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self._post_json("/devices/register", payload)
 
     def send_heartbeat(self, payload: dict[str, Any], token: str) -> dict[str, Any]:
         return self._post_json("/agents/heartbeat", payload, token=token)
+
+    def get_trust_keys(self, device_id: str, token: str) -> dict[str, Any]:
+        query = urllib.parse.urlencode({"device_id": device_id})
+        return self._get_json(f"/agents/trust-keys?{query}", token=token)
+
+    def submit_benchmark(self, payload: dict[str, Any], token: str) -> dict[str, Any]:
+        return self._post_json("/agents/benchmarks", payload, token=token)

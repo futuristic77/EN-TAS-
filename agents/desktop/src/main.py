@@ -15,7 +15,15 @@ for candidate in (str(AGENT_DIR), str(AGENT_DIR / "src"), str(REPO_ROOT)):
         sys.path.insert(0, candidate)
 
 from agents.shared.protocol import AGENT_PROTOCOL_VERSION, PRIVACY_GUARANTEES  # noqa: E402
+from agents.shared.sandbox_spec import SandboxPolicy  # noqa: E402
+from agents.shared.task_envelope import (  # noqa: E402
+    ReplayGuard,
+    TaskVerificationError,
+    TrustKeyStore,
+    verify_task_envelope,
+)
 from src.agent_identity import compute_device_fingerprint  # noqa: E402
+from src.benchmark import run_deep_benchmark, run_light_diagnostic  # noqa: E402
 from src.config_manager import AgentConfig, ConfigManager  # noqa: E402
 from src.emergency_stop import EmergencyStopController  # noqa: E402
 from src.hardware_detector import collect_hardware_profile  # noqa: E402
@@ -23,6 +31,13 @@ from src.logging_setup import configure_agent_logger  # noqa: E402
 from src.network_client import AgentNetworkClient  # noqa: E402
 from src.permission_manager import PermissionState  # noqa: E402
 from src.resource_limiter import ResourceLimits  # noqa: E402
+from src.sandbox import (  # noqa: E402
+    SandboxCleanupError,
+    SandboxExecutionError,
+    SandboxManager,
+    SandboxUnavailableError,
+    assess_sandbox_capabilities,
+)
 from src.system_monitor import sample_system_telemetry  # noqa: E402
 
 
@@ -65,6 +80,7 @@ def build_local_diagnostic_report(config: AgentConfig, emergency_armed: bool) ->
             "maxGpuPercent": limits.max_gpu_percent,
             "emergencyStopArmed": emergency_armed,
         },
+        "sandboxCapabilities": assess_sandbox_capabilities(),
         "privacyGuarantees": list(PRIVACY_GUARANTEES),
     }
 
@@ -140,9 +156,27 @@ def run_connected_once(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="EN-TAS Desktop Agent (Foundation 01)")
+    parser = argparse.ArgumentParser(description="EN-TAS Desktop Agent (Foundation 01 + 02)")
     parser.add_argument("--diagnostic", action="store_true", help="Run local hardware diagnostic without network calls")
-    parser.add_argument("--json", action="store_true", help="Output diagnostic report as JSON")
+    parser.add_argument("--json", action="store_true", help="Output diagnostic or check report as JSON")
+    parser.add_argument("--sandbox-check", action="store_true", help="Inspect OS-compatible sandbox isolation capabilities")
+    parser.add_argument(
+        "--sandbox-demo",
+        action="store_true",
+        help="Run harmless sandbox isolation demo (refused if runtime unavailable or consent missing)",
+    )
+    parser.add_argument("--benchmark-light", action="store_true", help="Run passive Level A hardware diagnostic report")
+    parser.add_argument(
+        "--benchmark-deep",
+        action="store_true",
+        help="Run bounded Level B hardware benchmark (requires consent + --confirm-deep-benchmark)",
+    )
+    parser.add_argument(
+        "--confirm-deep-benchmark",
+        action="store_true",
+        help="Explicit confirmation required to run Level B benchmark",
+    )
+    parser.add_argument("--verify-envelope", type=str, default=None, help="Verify a signed Ed25519 demo envelope JSON file")
     parser.add_argument("--grant-consent", action="store_true", help="Record explicit local consent for connected_idle mode")
     parser.add_argument("--revoke-consent", action="store_true", help="Switch back to diagnostic_only mode")
     parser.add_argument("--connect-once", action="store_true", help="Register (if needed) and send one heartbeat")
@@ -191,6 +225,69 @@ def main(argv: list[str] | None = None) -> int:
         print("Consent revoked. Agent returned to diagnostic_only mode.")
         return 0
 
+    if args.sandbox_check:
+        print(json.dumps(assess_sandbox_capabilities(), indent=2))
+        return 0
+
+    if args.sandbox_demo:
+        cfg = config_manager.load()
+        limits = ResourceLimits(cfg.max_cpu_percent, cfg.max_ram_percent, cfg.max_gpu_percent).clamped()
+        mgr = SandboxManager(emergency)
+        policy = SandboxPolicy(
+            cpu_limit_percent=min(limits.max_cpu_percent, 50),
+            memory_limit_mb=128,
+            disk_limit_mb=32,
+            timeout_seconds=10,
+            explicit_consent_granted=cfg.explicit_consent_granted,
+            emergency_stop_armed=emergency.is_armed(),
+        )
+        try:
+            res = mgr.run_harmless_demo(policy=policy, limits=limits)
+            print(json.dumps(res.to_dict(), indent=2))
+            return 0
+        except (PermissionError, ValueError, SandboxUnavailableError, SandboxCleanupError, SandboxExecutionError) as exc:
+            print(f"Sandbox demo refused/failed: {exc}", file=sys.stderr)
+            return 1
+
+    if args.benchmark_light:
+        cfg = config_manager.load()
+        limits = ResourceLimits(cfg.max_cpu_percent, cfg.max_ram_percent, cfg.max_gpu_percent).clamped()
+        report = run_light_diagnostic(
+            limits=limits,
+            explicit_consent_granted=cfg.explicit_consent_granted,
+            emergency=emergency,
+        )
+        print(json.dumps(report.to_dict(), indent=2))
+        return 0
+
+    if args.benchmark_deep:
+        cfg = config_manager.load()
+        limits = ResourceLimits(cfg.max_cpu_percent, cfg.max_ram_percent, cfg.max_gpu_percent).clamped()
+        try:
+            report = run_deep_benchmark(
+                limits=limits,
+                explicit_consent_granted=cfg.explicit_consent_granted,
+                deep_benchmark_consent=args.confirm_deep_benchmark,
+                emergency=emergency,
+            )
+            print(json.dumps(report.to_dict(), indent=2))
+            return 0
+        except (PermissionError, ValueError, RuntimeError) as exc:
+            print(f"Deep benchmark refused: {exc}", file=sys.stderr)
+            return 1
+
+    if args.verify_envelope:
+        try:
+            envelope = json.loads(Path(args.verify_envelope).read_text(encoding="utf-8"))
+            store = TrustKeyStore.load(config_manager.trust_store_file)
+            replay = ReplayGuard(cache_path=config_manager.replay_cache_file)
+            ver = verify_task_envelope(envelope, trust_store=store, replay_guard=replay)
+            print(json.dumps(ver.to_dict(), indent=2))
+            return 0
+        except (OSError, ValueError, TaskVerificationError) as exc:
+            print(f"Envelope verification failed: {exc}", file=sys.stderr)
+            return 1
+
     if args.connect_once:
         try:
             resp = run_connected_once(config_manager, emergency, api_url=args.api_url)
@@ -215,6 +312,8 @@ def main(argv: list[str] | None = None) -> int:
         for gpu in report["gpus"]:
             vram = f"{gpu['vramMb']} MB" if gpu["vramMb"] is not None else "VRAM n/a"
             print(f"  - [{gpu['index']}] {gpu['name']} ({gpu['vendor']}, {vram})")
+        sbx = report["sandboxCapabilities"]
+        print(f"Sandbox     : recommended={sbx['recommendedBackend']} (available={sbx['isolationAvailable']})")
     return 0
 
 

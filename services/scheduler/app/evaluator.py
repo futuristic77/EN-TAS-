@@ -16,6 +16,8 @@ class NodeSnapshot:
     allowed_cpu_percent: int
     allowed_ram_percent: int
     allowed_gpu_percent: int = 0
+    sandbox_available: bool | None = None
+    trust_store_synced: bool = True
 
 
 @dataclass(frozen=True)
@@ -40,9 +42,10 @@ def evaluate_node_readiness(
     stale_timeout_seconds: int = 120,
 ) -> ReadinessEvaluation:
     """
-    Evaluate node heartbeat freshness, status, permission mode, and resource limits.
+    Evaluate node heartbeat freshness, status, permission mode, resource limits,
+    and Foundation 02 sandbox/trust readiness.
 
-    Foundation 01 never dispatches client workloads (`dispatch_enabled = False`).
+    Foundation 01 & 02 never dispatch client workloads (`dispatch_enabled = False`).
     """
     ref_time = _as_utc(now or datetime.now(timezone.utc))
 
@@ -131,6 +134,24 @@ def evaluate_node_readiness(
             is_stale=False,
             eligible_for_future_dispatch=False,
             reason="invalid_resource_limits",
+            dispatch_enabled=False,
+        )
+
+    if node.sandbox_available is False:
+        return ReadinessEvaluation(
+            device_id=node.device_id,
+            is_stale=False,
+            eligible_for_future_dispatch=False,
+            reason="sandbox_runtime_unavailable",
+            dispatch_enabled=False,
+        )
+
+    if not node.trust_store_synced:
+        return ReadinessEvaluation(
+            device_id=node.device_id,
+            is_stale=False,
+            eligible_for_future_dispatch=False,
+            reason="trust_store_out_of_sync",
             dispatch_enabled=False,
         )
 
